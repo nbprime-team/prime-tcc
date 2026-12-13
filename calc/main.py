@@ -26,6 +26,31 @@ def decode_bytes(b):
     except Exception:
         return "".join(chr(x) for x in b)
 
+def _safe_text(s):
+    out = ""
+    for ch in str(s):
+        o = ord(ch)
+        if o < 32 or o == 127:
+            out += " "
+        else:
+            out += ch
+    out = out.strip()
+    if len(out) > 160:
+        out = out[:160]
+    return out
+
+def _err_text(e):
+    try:
+        a = getattr(e, "args", None)
+        if a:
+            return _safe_text(a[0])
+    except Exception:
+        pass
+    try:
+        return _safe_text(e)
+    except Exception:
+        return "error"
+
 class PrimeDebug:
     def __init__(self, filename="debug", quiet=False):
         try:
@@ -94,7 +119,7 @@ class ElfTools:
                         if end > required_size:
                             required_size = end
         except Exception as e:
-            p_error("[-] Error parsing ELF: " + str(e))
+            p_error("[-] Error parsing ELF: " + _err_text(e))
             return 0
         return (required_size + 3) & ~3
 
@@ -138,7 +163,7 @@ class ElfTools:
                 sym_off = tags[6]
                 syment = tags.get(11, 16)
         except Exception as e:
-            p_warning("[!] reloc scan failed: " + str(e))
+            p_warning("[!] reloc scan failed: " + _err_text(e))
             return 0
 
         def vma2file(v):
@@ -193,7 +218,7 @@ class ElfTools:
                     with uio.FileIO(filename, "wb") as f:
                         f.write(buf)
         except Exception as e:
-            p_error("[-] reloc patch failed: " + str(e))
+            p_error("[-] reloc patch failed: " + _err_text(e))
             return 0
         if patched:
             p_log("[*] fixed %d global-symbol reference(s) "
@@ -241,7 +266,7 @@ class ElfTools:
                     carry = window[-7:]
                     pos += len(chunk)
         except Exception as e:
-            p_error("[-] find_magic: " + str(e))
+            p_error("[-] find_magic: " + _err_text(e))
             return 0
 
     @staticmethod
@@ -526,7 +551,8 @@ def _slot_load(dbg, loader):
         p_log("[+] reusing resident tcc.elf at 0x{:08X} (tcc.slot)".format(base))
         return entry, log_addr
     except Exception as e:
-        p_warning("[!] tcc.slot unusable (%r); reloading tcc.elf" % (e,))
+        p_warning("[!] tcc.slot unusable (" + _err_text(e) +
+                  "); reloading tcc.elf")
         return None
 
 def _slot_save(loader, log_addr, state=SLOT_IDLE, quiet=False):
@@ -540,7 +566,7 @@ def _slot_save(loader, log_addr, state=SLOT_IDLE, quiet=False):
             p_log("[+] tcc.slot saved (tcc.elf stays resident)")
         return True
     except Exception as e:
-        p_warning("[!] could not write tcc.slot: %r" % (e,))
+        p_warning("[!] could not write tcc.slot: " + _err_text(e))
         return False
 
 def _remove_slot(dbg=None):
@@ -703,10 +729,40 @@ def tcc_argv(extra=None):
     ])
     return argv
 
+def _read_source(source_text, source_file):
+    if source_text is not None:
+        return source_text
+    if source_file is not None:
+        try:
+            with uio.FileIO(source_file, "rb") as f:
+                return decode_bytes(f.read())
+        except Exception:
+            p_error("[-] cannot open " + _safe_text(source_file))
+            return None
+    try:
+        with uio.FileIO("main.py", "rb") as f:
+            txt = decode_bytes(f.read())
+    except Exception:
+        p_error("[-] cannot open main.py")
+        return None
+    start = txt.rfind("/* PRIME-C-CODE-BEGIN */")
+    end = txt.rfind("/* PRIME-C-CODE-END */")
+    if start < 0 or end < 0:
+        p_error("[-] no PRIME-C-CODE markers found")
+        return None
+    return txt[start + len("/* PRIME-C-CODE-BEGIN */"):end]
+
 def compile_and_run(source_text=None, source_file=None, extra=None):
     p_log("--- primetcc: TCC on HP Prime ---")
 
     if not _handle_stale_logs():
+        return
+
+    code = _read_source(source_text, source_file)
+    if code is None:
+        return
+    if not code.strip():
+        p_error("[-] source is empty")
         return
 
     dbg = None
@@ -721,31 +777,14 @@ def compile_and_run(source_text=None, source_file=None, extra=None):
     _slot_log_addr = 0
     STEP = "init"
     try:
-        STEP = "debug interface"
-        dbg = PrimeDebug()
-
-        if source_text is not None:
-            code = source_text
-        elif source_file is not None:
-            with uio.FileIO(source_file, "rb") as f:
-                code = decode_bytes(f.read())
-        else:
-            try:
-                with uio.FileIO("main.py", "rb") as f:
-                    txt = decode_bytes(f.read())
-            except Exception:
-                txt = ""
-
-            start = txt.rfind("/* PRIME-C-CODE-BEGIN */")
-            end = txt.rfind("/* PRIME-C-CODE-END */")
-            if start < 0 or end < 0:
-                p_error("[-] no PRIME-C-CODE markers found")
-                return
-            code = txt[start + len("/* PRIME-C-CODE-BEGIN */"):end]
+        STEP = "write code.c"
         with uio.FileIO("code.c", "wb") as f:
             f.write(code.encode("utf-8"))
 
         p_log("[*] source written to code.c")
+
+        STEP = "debug interface"
+        dbg = PrimeDebug()
 
         _remove_file("code.elf", dbg)
         STEP = "load tcc.elf"
@@ -900,17 +939,12 @@ def compile_and_run(source_text=None, source_file=None, extra=None):
             loader2.unload()
             p_log("[+] code.elf freed (resident input hook)")
         except Exception as e:
-            p_warning("[!] unload failed: %r" % (e,))
+            p_warning("[!] unload failed: " + _err_text(e))
         _run_ok = True
     except KeyboardInterrupt:
         p_warning("\n[!] Interrupted")
     except Exception as e:
-        p_error("[!!] error at step '%s': %r (type %s)" % (STEP, e, type(e).__name__))
-        try:
-            import sys as _sys
-            _sys.print_exception(e)
-        except Exception:
-            pass
+        p_error("[!!] " + STEP + ": " + _err_text(e))
     finally:
         if not _prog_ok:
             _append_trace(b"M1 entering-finally\n")
@@ -1053,7 +1087,7 @@ def shell():
         except KeyboardInterrupt:
             p_warning("[!] interrupted")
         except Exception as e:
-            p_error("[!!] %s" % (e,))
+            p_error("[!!] " + _err_text(e))
     p_log("bye")
 
 def main():
