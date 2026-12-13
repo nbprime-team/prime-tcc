@@ -11,3 +11,6 @@ src/tinycc-mob/config.h
 # 现成的完整包见 GitHub Release（tag v1，资产 primetcc.hpappdir.zip）：
 #   gh release download v1 -R nbprime-team/prime-tcc -p 'primetcc.hpappdir.zip' -D .
 primetcc.hpappdir/
+
+__pycache__/
+*.pyc
