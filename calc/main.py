@@ -1,42 +1,10 @@
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 import ustruct as struct
 import uio
 import hpprime
 
-
+SOURCE_FILE = ""
+SOURCE_TEXT = ""
+AUTO_RUN = False
 
 try:
     from moreprint import p_log, p_warning, p_error, p_pass, p_out
@@ -52,16 +20,11 @@ except Exception:
     def p_out(text):
         print(text)
 
-
 def decode_bytes(b):
-
     try:
         return b.decode("utf-8")
     except Exception:
         return "".join(chr(x) for x in b)
-
-
-
 
 class PrimeDebug:
     def __init__(self, filename="debug", quiet=False):
@@ -98,7 +61,6 @@ class PrimeDebug:
             val = struct.unpack("<I", data[i:i + 4])[0]
             self.write_mem(addr + i, val)
 
-
 BASE = 0x307FBCAC
 
 def get_addr(int_id):
@@ -108,11 +70,9 @@ ADDR_MALLOC = get_addr(0x10037)
 ADDR_FREE = get_addr(0x1003A)
 ADDR_WREMOVE = get_addr(0x10274)
 
-
 class ElfTools:
     @staticmethod
     def get_elf_memory_size(filename):
-
         required_size = 0
         try:
             with uio.FileIO(filename, "rb") as f:
@@ -140,18 +100,6 @@ class ElfTools:
 
     @staticmethod
     def patch_shared_relocs(filename):
-
-
-
-
-
-
-
-
-
-
-
-
         try:
             with uio.FileIO(filename, "rb") as f:
                 ehdr = f.read(52)
@@ -238,7 +186,6 @@ class ElfTools:
                             f.seek(pos)
                             f.write(blob)
                 except Exception:
-
                     with uio.FileIO(filename, "rb") as f:
                         buf = bytearray(f.read())
                     for pos, blob in updates:
@@ -255,9 +202,6 @@ class ElfTools:
 
     @staticmethod
     def find_magic_addr(filename, magic, loaded_base):
-
-
-
         try:
             with uio.FileIO(filename, "rb") as f:
                 ehdr = f.read(52)
@@ -302,7 +246,6 @@ class ElfTools:
 
     @staticmethod
     def find_primerlog_addr(filename, loaded_base):
-
         return ElfTools.find_magic_addr(filename, b"PRIMELOG", loaded_base)
 class ShellcodeElfLoader:
     def __init__(self, dbg):
@@ -312,7 +255,23 @@ class ShellcodeElfLoader:
         self.loaded_elf_raw = 0
         self.loaded_elf_size = 0
         self.entry_point = 0
-        self.loader_code = b'\x0b\x00\x00\xea\x04\x00-\xe5\x04\xe0-\xe5o\x02\x01\xef\x04\x00-\xe5\x04\xe0-\xe5\xca\x00\x01\xef\x04\x00-\xe5\x04\xe0-\xe5\xd4\x00\x01\xef\x04\x00-\xe5\x04\xe0-\xe5\xcf\x00\x01\xefh2\x9f\xe5\xf0O-\xe9\x030\x8f\xe0\x00 \xa0\xe1\x01`\xa0\xe1\x03\x00\x93\xe8d\xd0M\xe2\x04\x00\x8d\xe5\xb8\x10\xcd\xe1\x02\x00\xa0\xe1\x04\x10\x8d\xe2\xe7\xff\xff\xeb\x00@P\xe2s\x00\x00\n\x040\xa0\xe1\x01 \xa0\xe34\x10\xa0\xe3,\x00\x8d\xe2\xe6\xff\xff\xeb\x01\x00P\xe3j\x00\x00\x1a\xbc"\xdd\xe1\x142\x9f\xe5\x03\x00R\xe1f\x00\x00\x1aH\x10\x9d\xe5\x00 \xa0\xe3\x04\x00\xa0\xe1\xdf\xff\xff\xeb\xb85\xdd\xe1\x00\x00S\xe3x\x00\x00\n\x00P\xa0\xe3\x05p\xa0\xe1\x0c\xa0\x8d\xe2\x04\x00\x00\xea\xb85\xdd\xe1\x02\x00[\xe3\x14p\x9d\x05\x05\x00S\xe1\x19\x00\x00\xda\x040\xa0\xe1\x01 \xa0\xe3 \x10\xa0\xe3\n\x00\xa0\xe1\xcb\xff\xff\xeb\x0c\xb0\x9d\xe5\x01P\x85\xe2\x01\x00[\xe3\xf1\xff\xff\x1a\x1c0\x9d\xe5\x14\x80\x9d\xe5H\x90\x9d\xe5\x00\x00S\xe3\x08\x80\x86\xe0\x85\x92\x89\xe0K\x00\x00\x1a  \x9d\xe5\x03\x00R\xe1U\x00\x00\x8a\t\x10\xa0\xe1\x00 \xa0\xe3\x04\x00\xa0\xe1\xbc\xff\xff\xeb\xb85\xdd\xe1\x05\x00S\xe1\xe5\xff\xff\xca\x04\x00\xa0\xe1\xb1\xff\xff\xeb\x00\x00W\xe3/\x00\x00\n\x070\x96\xe7\x07p\x86\xe0\x00\x00S\xe3+\x00\x00\n\x00 \xa0\xe3\x08\xc0\xa0\xe3\x02\x00\xa0\xe1\x02\xe0\xa0\xe1\x11\x00S\xe3\x04\xe0\x97\x05\x04\x00\x00\n\x12\x00S\xe3\x04\x00\x97\x05\x01\x00\x00\n\x13\x00S\xe3\x04\xc0\x97\x05\x080\xb7\xe5\x01 \x82\xe2\x00\x00S\xe3d\x00R\x13\x01\x10\xa0\x13\x00\x10\xa0\x03\xf0\xff\xff\x1a\x00\x00^\xe3\x00\x00P\x13\x15\x00\x00\n\x00\x00\\\xe3\x08\xc0\xa0\x03\x0c\x00P\xe1\x11\x00\x00:\x0c\x00@\xe0\x00\x00\\\xe1\x01\x10\x81\xe2\xfb\xff\xff\x9a\x00\x00Q\xe3\x0b\x00\x00\n\x81\x11\x86\xe0\x0e0\x86\xe0\x0e\x10\x81\xe0\x04 \xd3\xe5\x080\x83\xe2\x17\x00R\xe3\x08\x00\x13\x05\x00 \x96\x07\x02 \x86\x00\x00 \x86\x07\x01\x00S\xe1\xf6\xff\xff\x1a\x000\xa0\xe3~\xff\x17\xee\xfd\xff\xff\x1a\x9a?\x07\xee\x15?\x07\xeeD0\x9d\xe5\x03\x00\x86\xe0d\xd0\x8d\xe2\xf0\x8f\xbd\xe8\x04\x00\xa0\xe1t\xff\xff\xeb\x00\x00\xa0\xe3d\xd0\x8d\xe2\xf0\x8f\xbd\xe8\x10\x10\x9d\xe5\x00 \xa0\xe3\x04\x00\xa0\xe1s\xff\xff\xeb\x1c \x9d\xe5\x040\xa0\xe1\x0b\x10\xa0\xe1\x08\x00\xa0\xe1k\xff\xff\xeb\x1c0\x9d\xe5  \x9d\xe5\x03\x00R\xe1\xa9\xff\xff\x9a\x030\x88\xe0\x02\x80\x88\xe0\x00 \xa0\xe3\x01 \xc3\xe4\x08\x00S\xe1\xfc\xff\xff\x1a\xa2\xff\xff\xea\x04\x00\xa0\xe1[\xff\xff\xeb\xda\xff\xff\xeah\x02\x00\x00\x7fE\x00\x00r\x00b\x00\x00\x00'
+        self.loader_code = (
+            b"\x0b\x00\x00\xea\x04\x00\x2d\xe5\x04\xe0\x2d\xe5\x6f\x02\x01\xef\x04\x00\x2d\xe5\x04\xe0\x2d\xe5\xca\x00\x01\xef\x04\x00\x2d\xe5\x04\xe0\x2d\xe5\xd4\x00\x01\xef\x04\x00\x2d\xe5\x04\xe0\x2d\xe5"
+            b"\xcf\x00\x01\xef\x68\x32\x9f\xe5\xf0\x4f\x2d\xe9\x03\x30\x8f\xe0\x00\x20\xa0\xe1\x01\x60\xa0\xe1\x03\x00\x93\xe8\x64\xd0\x4d\xe2\x04\x00\x8d\xe5\xb8\x10\xcd\xe1\x02\x00\xa0\xe1\x04\x10\x8d\xe2"
+            b"\xe7\xff\xff\xeb\x00\x40\x50\xe2\x73\x00\x00\x0a\x04\x30\xa0\xe1\x01\x20\xa0\xe3\x34\x10\xa0\xe3\x2c\x00\x8d\xe2\xe6\xff\xff\xeb\x01\x00\x50\xe3\x6a\x00\x00\x1a\xbc\x22\xdd\xe1\x14\x32\x9f\xe5"
+            b"\x03\x00\x52\xe1\x66\x00\x00\x1a\x48\x10\x9d\xe5\x00\x20\xa0\xe3\x04\x00\xa0\xe1\xdf\xff\xff\xeb\xb8\x35\xdd\xe1\x00\x00\x53\xe3\x78\x00\x00\x0a\x00\x50\xa0\xe3\x05\x70\xa0\xe1\x0c\xa0\x8d\xe2"
+            b"\x04\x00\x00\xea\xb8\x35\xdd\xe1\x02\x00\x5b\xe3\x14\x70\x9d\x05\x05\x00\x53\xe1\x19\x00\x00\xda\x04\x30\xa0\xe1\x01\x20\xa0\xe3\x20\x10\xa0\xe3\x0a\x00\xa0\xe1\xcb\xff\xff\xeb\x0c\xb0\x9d\xe5"
+            b"\x01\x50\x85\xe2\x01\x00\x5b\xe3\xf1\xff\xff\x1a\x1c\x30\x9d\xe5\x14\x80\x9d\xe5\x48\x90\x9d\xe5\x00\x00\x53\xe3\x08\x80\x86\xe0\x85\x92\x89\xe0\x4b\x00\x00\x1a\x20\x20\x9d\xe5\x03\x00\x52\xe1"
+            b"\x55\x00\x00\x8a\x09\x10\xa0\xe1\x00\x20\xa0\xe3\x04\x00\xa0\xe1\xbc\xff\xff\xeb\xb8\x35\xdd\xe1\x05\x00\x53\xe1\xe5\xff\xff\xca\x04\x00\xa0\xe1\xb1\xff\xff\xeb\x00\x00\x57\xe3\x2f\x00\x00\x0a"
+            b"\x07\x30\x96\xe7\x07\x70\x86\xe0\x00\x00\x53\xe3\x2b\x00\x00\x0a\x00\x20\xa0\xe3\x08\xc0\xa0\xe3\x02\x00\xa0\xe1\x02\xe0\xa0\xe1\x11\x00\x53\xe3\x04\xe0\x97\x05\x04\x00\x00\x0a\x12\x00\x53\xe3"
+            b"\x04\x00\x97\x05\x01\x00\x00\x0a\x13\x00\x53\xe3\x04\xc0\x97\x05\x08\x30\xb7\xe5\x01\x20\x82\xe2\x00\x00\x53\xe3\x64\x00\x52\x13\x01\x10\xa0\x13\x00\x10\xa0\x03\xf0\xff\xff\x1a\x00\x00\x5e\xe3"
+            b"\x00\x00\x50\x13\x15\x00\x00\x0a\x00\x00\x5c\xe3\x08\xc0\xa0\x03\x0c\x00\x50\xe1\x11\x00\x00\x3a\x0c\x00\x40\xe0\x00\x00\x5c\xe1\x01\x10\x81\xe2\xfb\xff\xff\x9a\x00\x00\x51\xe3\x0b\x00\x00\x0a"
+            b"\x81\x11\x86\xe0\x0e\x30\x86\xe0\x0e\x10\x81\xe0\x04\x20\xd3\xe5\x08\x30\x83\xe2\x17\x00\x52\xe3\x08\x00\x13\x05\x00\x20\x96\x07\x02\x20\x86\x00\x00\x20\x86\x07\x01\x00\x53\xe1\xf6\xff\xff\x1a"
+            b"\x00\x30\xa0\xe3\x7e\xff\x17\xee\xfd\xff\xff\x1a\x9a\x3f\x07\xee\x15\x3f\x07\xee\x44\x30\x9d\xe5\x03\x00\x86\xe0\x64\xd0\x8d\xe2\xf0\x8f\xbd\xe8\x04\x00\xa0\xe1\x74\xff\xff\xeb\x00\x00\xa0\xe3"
+            b"\x64\xd0\x8d\xe2\xf0\x8f\xbd\xe8\x10\x10\x9d\xe5\x00\x20\xa0\xe3\x04\x00\xa0\xe1\x73\xff\xff\xeb\x1c\x20\x9d\xe5\x04\x30\xa0\xe1\x0b\x10\xa0\xe1\x08\x00\xa0\xe1\x6b\xff\xff\xeb\x1c\x30\x9d\xe5"
+            b"\x20\x20\x9d\xe5\x03\x00\x52\xe1\xa9\xff\xff\x9a\x03\x30\x88\xe0\x02\x80\x88\xe0\x00\x20\xa0\xe3\x01\x20\xc3\xe4\x08\x00\x53\xe1\xfc\xff\xff\x1a\xa2\xff\xff\xea\x04\x00\xa0\xe1\x5b\xff\xff\xeb"
+            b"\xda\xff\xff\xea\x68\x02\x00\x00\x7f\x45\x00\x00\x72\x00\x62\x00\x00\x00"
+        )
 
     def upload_loader(self):
         size = len(self.loader_code)
@@ -328,16 +287,11 @@ class ShellcodeElfLoader:
         return True
 
     def load_elf(self, filename):
-
-
         mem_size = ElfTools.get_elf_memory_size(filename)
         p_log("[*] ELF requires memory: {} bytes".format(mem_size))
         if mem_size == 0:
             return 0, 0
         self.loaded_elf_size = mem_size
-
-
-
 
         raw = self.dbg.call(ADDR_MALLOC, mem_size + 16)
         if raw == 0:
@@ -363,7 +317,6 @@ class ShellcodeElfLoader:
                 self.free_image()
                 return 0, 0
 
-
             log_addr = ElfTools.find_primerlog_addr(filename, self.loaded_elf_base)
             p_log("[+] PRIMELOG ring at: 0x{:08X}".format(log_addr))
             return self.entry_point, log_addr
@@ -372,7 +325,6 @@ class ShellcodeElfLoader:
                 self.dbg.call(ADDR_FREE, path_addr)
 
     def free_image(self):
-
         if self.loaded_elf_raw:
             self.dbg.call(ADDR_FREE, self.loaded_elf_raw)
             self.loaded_elf_raw = 0
@@ -384,7 +336,6 @@ class ShellcodeElfLoader:
             self.dbg.call(ADDR_FREE, self.loader_addr)
             self.loader_addr = 0
 
-
 def str_to_utf16le_bytes(s):
     res = bytearray()
     for ch in s:
@@ -395,20 +346,7 @@ def str_to_utf16le_bytes(s):
     res.append(0)
     return bytes(res)
 
-
-
-
-
 class LogReader:
-
-
-
-
-
-
-
-
-
     def __init__(self, dbg, log_addr, color_fn=p_log, classify=False, start=0):
         self.dbg = dbg
         self.addr = log_addr
@@ -420,7 +358,6 @@ class LogReader:
 
     @staticmethod
     def head(dbg, log_addr):
-
         if not log_addr:
             return 0
         return struct.unpack("<I", dbg.read_mem(log_addr + 8, 4))[0]
@@ -468,18 +405,8 @@ class LogReader:
             return txt
         return None
 
-
-
-
-
-
-
 CONFIG_MAGIC = 0xD00BC760
 RING = 32768
-
-
-
-
 
 INPUT_ENABLE = True
 
@@ -513,13 +440,7 @@ class ConfigBuilder:
             self.dbg.call(ADDR_FREE, a)
         self.allocations = []
 
-
-
-
-
-
 def _parse_rt_ret(text):
-
     i = text.rfind("RT_RET:")
     if i < 0:
         return None
@@ -533,32 +454,6 @@ def _parse_rt_ret(text):
     except Exception:
         return None
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 TCC_SLOT = "tcc.slot"
 SLOT_MAGIC = 0x32534354
 SLOT_FMT = "<IIIIIIII"
@@ -566,7 +461,6 @@ SLOT_LEN = 32
 SLOT_IDLE = 0
 SLOT_BUSY = 1
 LOADER_MAGIC = b"\x0b\x00\x00\xea"
-
 
 def _tcc_file_size():
     try:
@@ -576,10 +470,7 @@ def _tcc_file_size():
     except Exception:
         return 0
 
-
 def _tcc_elf_header():
-
-
     try:
         with uio.FileIO("tcc.elf", "rb") as f:
             ehdr = f.read(52)
@@ -594,10 +485,7 @@ def _tcc_elf_header():
     except Exception:
         return b""
 
-
 def _slot_load(dbg, loader):
-
-
     try:
         with uio.FileIO(TCC_SLOT, "rb") as f:
             b = f.read(SLOT_LEN)
@@ -616,8 +504,8 @@ def _slot_load(dbg, loader):
                 why = "previous run did not finish (crash/restart?)"
             elif min(la, base, entry, log_addr) < 0x30000000:
                 why = "bad addresses"
-            elif file_size != _tcc_file_size() or \
-                    mem_size != ElfTools.get_elf_memory_size("tcc.elf"):
+            elif (file_size != _tcc_file_size() or
+                  mem_size != ElfTools.get_elf_memory_size("tcc.elf")):
                 why = "tcc.elf on disk changed"
             elif dbg.read_mem(la, 4) != LOADER_MAGIC:
                 why = "loader shellcode gone"
@@ -641,7 +529,6 @@ def _slot_load(dbg, loader):
         p_warning("[!] tcc.slot unusable (%r); reloading tcc.elf" % (e,))
         return None
 
-
 def _slot_save(loader, log_addr, state=SLOT_IDLE, quiet=False):
     try:
         b = struct.pack(SLOT_FMT, SLOT_MAGIC, state, loader.loader_addr,
@@ -656,36 +543,22 @@ def _slot_save(loader, log_addr, state=SLOT_IDLE, quiet=False):
         p_warning("[!] could not write tcc.slot: %r" % (e,))
         return False
 
-
 def _remove_slot(dbg=None):
-
     return _remove_file(TCC_SLOT, dbg)
 
-
 def reset_tcc():
-
-
-
     if _remove_slot():
         p_log("[+] tcc.slot removed; next run reloads tcc.elf")
     else:
         p_log("[!] no tcc.slot to remove")
 
-
-
-
-
-
-
 TRACE_DIR = "C:\\DATA\\primetcc.hpappdir"
-
 
 def _open_file_dbg():
     try:
         return PrimeDebug(quiet=True)
     except Exception:
         return None
-
 
 def _delete_path(path, dbg):
     b = str_to_utf16le_bytes(path)
@@ -701,7 +574,6 @@ def _delete_path(path, dbg):
         except Exception:
             pass
 
-
 def _delete_name(name, dbg):
     for p in (TRACE_DIR + "\\" + name, name):
         try:
@@ -710,7 +582,6 @@ def _delete_name(name, dbg):
         except Exception:
             pass
     return False
-
 
 def _remove_file(name, dbg=None):
     if dbg is not None:
@@ -736,9 +607,6 @@ def _remove_file(name, dbg=None):
     return False
 
 def _append_trace(line):
-
-
-
     for path in (TRACE_DIR + "\\crash.log", "crash.log"):
         try:
             with uio.FileIO(path, "ab") as f:
@@ -754,12 +622,7 @@ def _append_trace(line):
     except Exception:
         pass
 
-
 def _clear_trace_files(dbg=None):
-
-
-
-
     d = dbg
     own = False
     if d is None:
@@ -776,10 +639,7 @@ def _clear_trace_files(dbg=None):
             except Exception:
                 pass
 
-
 def _read_any(name):
-
-
     for p in (TRACE_DIR + "\\" + name, name):
         try:
             with uio.FileIO(p, "rb") as f:
@@ -788,10 +648,7 @@ def _read_any(name):
             pass
     return b""
 
-
 def _trace_logs_exist():
-
-
     have = False
     st = _read_any("stage.txt")
     if st:
@@ -804,9 +661,6 @@ def _trace_logs_exist():
         p_warning(decode_bytes(prev))
         p_log("--- end previous log ---")
 
-
-
-
     cr = _read_any("crash.log")
     if cr:
         have = True
@@ -814,12 +668,7 @@ def _trace_logs_exist():
                   decode_bytes(cr).strip())
     return have
 
-
 def _handle_stale_logs():
-
-
-
-
     if not _trace_logs_exist():
         return True
     p_warning("[!] The previous run did not finish cleanly; the program")
@@ -836,29 +685,26 @@ def _handle_stale_logs():
     p_log("    and answer y to clear the logs (the logs stay readable).")
     return False
 
-
-
-
-
-
-def tcc_argv():
-    return [
+def tcc_argv(extra=None):
+    argv = [
         "tcc",
         "-nostdlib", "-shared", "-Wl,-e,hp_entry",
         "-I", "C:\\DATA\\primetcc.hpappdir",
+    ]
+    if extra:
+        argv.extend(extra)
+    argv.extend([
         "-o", "C:\\DATA\\primetcc.hpappdir\\code.elf",
         "C:\\DATA\\primetcc.hpappdir\\code.c",
         "C:\\DATA\\primetcc.hpappdir\\rt_core.o",
         "C:\\DATA\\primetcc.hpappdir\\rt_svc.o",
         "C:\\DATA\\primetcc.hpappdir\\rt_aeabi.o",
         "C:\\DATA\\primetcc.hpappdir\\rt_math.o",
-    ]
+    ])
+    return argv
 
-
-def compile_and_run(source_text=None, source_file=None):
-
+def compile_and_run(source_text=None, source_file=None, extra=None):
     p_log("--- primetcc: TCC on HP Prime ---")
-
 
     if not _handle_stale_logs():
         return
@@ -878,26 +724,17 @@ def compile_and_run(source_text=None, source_file=None):
         STEP = "debug interface"
         dbg = PrimeDebug()
 
-
-
-
-
         if source_text is not None:
             code = source_text
         elif source_file is not None:
             with uio.FileIO(source_file, "rb") as f:
                 code = decode_bytes(f.read())
         else:
-
             try:
                 with uio.FileIO("main.py", "rb") as f:
                     txt = decode_bytes(f.read())
             except Exception:
                 txt = ""
-
-
-
-
 
             start = txt.rfind("/* PRIME-C-CODE-BEGIN */")
             end = txt.rfind("/* PRIME-C-CODE-END */")
@@ -910,11 +747,8 @@ def compile_and_run(source_text=None, source_file=None):
 
         p_log("[*] source written to code.c")
 
-
         _remove_file("code.elf", dbg)
         STEP = "load tcc.elf"
-
-
 
         loader = ShellcodeElfLoader(dbg)
         slot = _slot_load(dbg, loader)
@@ -930,20 +764,16 @@ def compile_and_run(source_text=None, source_file=None):
                 loader.unload()
                 return
 
-
         _slot_log_addr = log_addr
         _slot_busy = _slot_save(loader, log_addr, SLOT_BUSY,
                                 quiet=slot is not None)
 
-
         STEP = "run TCC"
         cfg_b = ConfigBuilder(dbg)
-        cfg_addr = cfg_b.build(tcc_argv())
+        cfg_addr = cfg_b.build(tcc_argv(extra))
         p_log("[*] starting TCC...")
 
-
         log_start = LogReader.head(dbg, log_addr)
-
 
         _tcc_running = True
         ret = dbg.call(entry, cfg_addr, 0)
@@ -992,7 +822,6 @@ def compile_and_run(source_text=None, source_file=None):
         if cfg_b:
             cfg_b.free_all()
 
-
         if exit_code is None:
             p_error("[-] TCC did not finish (timeout); aborting")
             return
@@ -1009,8 +838,6 @@ def compile_and_run(source_text=None, source_file=None):
             p_error("[-] code.elf was not produced; TCC failed")
             return
 
-
-
         ElfTools.patch_shared_relocs("code.elf")
 
         STEP = "load code.elf"
@@ -1021,8 +848,6 @@ def compile_and_run(source_text=None, source_file=None):
         if not entry2:
             p_error("[-] failed to load code.elf")
             return
-
-
 
         state_addr = ElfTools.find_magic_addr("tcc.elf", b"PRIMEIN",
                                               loader.loaded_elf_base)
@@ -1041,8 +866,6 @@ def compile_and_run(source_text=None, source_file=None):
         _prog_started = True
         ret2 = dbg.call(entry2, state_addr, 0)
 
-
-
         _prog_ok = True
         _append_trace(b"M0 python-regained r0=0x%08X\n" % (ret2 & 0xFFFFFFFF))
 
@@ -1060,7 +883,6 @@ def compile_and_run(source_text=None, source_file=None):
                 print(reader2.pend)
         tail += reader2.pend
 
-
         real_ret = _parse_rt_ret(tail)
         if real_ret is not None:
             retline = "\n[+] user program returned: {} (RT_RET; debug interface said 0x{:08X})".format(
@@ -1074,14 +896,12 @@ def compile_and_run(source_text=None, source_file=None):
         else:
             p_error(retline)
 
-
         try:
             loader2.unload()
             p_log("[+] code.elf freed (resident input hook)")
         except Exception as e:
             p_warning("[!] unload failed: %r" % (e,))
         _run_ok = True
-
     except KeyboardInterrupt:
         p_warning("\n[!] Interrupted")
     except Exception as e:
@@ -1102,22 +922,16 @@ def compile_and_run(source_text=None, source_file=None):
         if not _prog_ok:
             _append_trace(b"M2 cfg-freed\n")
 
-
-
         if loader2 is not None and (_prog_ok or not _prog_started):
             try:
                 loader2.unload()
             except Exception:
                 pass
 
-
-
         if _slot_busy and not _tcc_running and loader is not None:
             _slot_save(loader, _slot_log_addr, SLOT_IDLE, quiet=True)
         if not _prog_ok:
             _append_trace(b"M3 tcc-kept-resident\n")
-
-
 
         if _run_ok:
             _clear_trace_files(dbg)
@@ -1132,22 +946,124 @@ def compile_and_run(source_text=None, source_file=None):
             _append_trace(b"M4 dbg-closed\n")
         p_pass("--- done ---")
 
+def _local_file(path):
+    p = path.replace("/", "\\")
+    i = p.rfind("\\")
+    if i >= 0:
+        p = p[i + 1:]
+    return p
 
+def compile_file(path, extra=None):
+    return compile_and_run(source_file=_local_file(path), extra=extra)
 
+def compile_text(text, extra=None):
+    return compile_and_run(source_text=text, extra=extra)
 
+def run_file(path):
+    return compile_file(path)
+
+def run_default():
+    if SOURCE_TEXT:
+        return compile_text(SOURCE_TEXT)
+    if SOURCE_FILE:
+        return compile_file(SOURCE_FILE)
+    return compile_and_run()
+
+def _shell_run(args):
+    if args and args[0] == "-run":
+        args = args[1:]
+    src = None
+    extra = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-o":
+            i += 2
+            continue
+        if a in ("-I", "-D", "-U", "-L", "-l"):
+            extra.append(a)
+            if i + 1 < len(args):
+                extra.append(args[i + 1])
+                i += 1
+        elif a.startswith("-"):
+            extra.append(a)
+        elif src is None:
+            src = a
+        else:
+            extra.append(a)
+        i += 1
+    if src is None:
+        p_error("[-] usage: tcc -run file.c")
+        return
+    compile_file(src, extra)
+
+def _shell_command(line):
+    parts = line.split()
+    cmd = parts[0].lower()
+    if cmd in ("exit", "quit"):
+        return False
+    if cmd in ("clear", "cls"):
+        try:
+            hpprime.eval('print()')
+        except Exception:
+            pass
+        return True
+    if cmd == "help":
+        p_log("tcc -run file.c")
+        p_log("run file.c")
+        p_log("run")
+        p_log("reset")
+        p_log("clear")
+        p_log("exit")
+        return True
+    if cmd == "reset":
+        reset_tcc()
+        return True
+    if cmd == "run":
+        if len(parts) > 1:
+            compile_file(parts[1])
+        else:
+            run_default()
+        return True
+    if cmd == "tcc":
+        _shell_run(parts[1:])
+        return True
+    if cmd.endswith(".c"):
+        compile_file(cmd)
+        return True
+    p_error("[-] unknown command: " + cmd)
+    return True
+
+def shell():
+    p_log("primetcc shell")
+    while True:
+        try:
+            line = input("tcc> ")
+        except KeyboardInterrupt:
+            p_log("")
+            continue
+        except EOFError:
+            break
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            if not _shell_command(line):
+                break
+        except KeyboardInterrupt:
+            p_warning("[!] interrupted")
+        except Exception as e:
+            p_error("[!!] %s" % (e,))
+    p_log("bye")
 
 def main():
-
-
     try:
         hpprime.eval('print()')
     except Exception:
         pass
-    compile_and_run()
-
-
-
-
+    if AUTO_RUN:
+        run_default()
+    shell()
 
 _AUTORUN = True
 try:
@@ -1162,12 +1078,6 @@ if _AUTORUN:
 
 """
 
-
-
-
-
-
-
 /* PRIME-C-CODE-BEGIN */
 #include "prime.h"
 
@@ -1175,11 +1085,5 @@ int main(void) {
     return 0;
 }
 /* PRIME-C-CODE-END */
-
-
-
-
-
-
 
 """
