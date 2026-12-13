@@ -29,6 +29,8 @@
 | 项 | 说明 |
 |---|---|
 | 真机验证 | 在计算器上运行 `tcc.elf`，编译并运行一个用户 `code.c`，确认端到端可用 |
+| 内存泄漏修复：重建产物 | `calc/main.py` 的修复无需构建、直接生效；`hp_rt.c`（程序栈释放）与 `hp_libc.c`（`tcc.log` 句柄）的修复需用基线工具链 `make all` 重建 `prebuilt/rt_core.o` 与 `prebuilt/tcc.elf` 后再 `make deploy`（详见 README「内存」） |
+| 内存泄漏修复：真机复测 | 连续跑 5 次 1+1，确认自由内存在第 1 次之后不再下降；另外确认固件线程（`create_thread`，512KB 栈）在线程函数返回后被回收——模拟器不模拟线程栈，无法验证 |
 | `B1` malloc 对齐 | `toolchain/sdk/src/hp_rt.c` 按 **8 字节**对齐；`API.md` 写的是 4 字节 —— 以哪边为准待确认 |
 | `make host` | host 侧 TCC 目标未验证 |
 | `make test` | 依赖 `tests/`（模拟器/harness），当前未提供 |

@@ -16,9 +16,16 @@ main.py —— primetcc（HP Prime 上的 TCC）计算器端启动器。
      并与 rt_svc.o / rt_aeabi.o / rt_math.o 一起链接）。
   4. TCC 运行期间流式回显其 PRIMELOG 输出。
   5. 若产出了 code.elf，则加载并运行它（入口 hp_entry，纯透传到
-     main()），并打印其 PRIMELOG 输出与返回值。code.elf 故意不在退出
-     时释放：OS UI 线程随时可能阻塞在输入钩子里，释放会导致下次按键
-     时计算器崩溃（已硬件验证）。
+     main()），并打印其 PRIMELOG 输出与返回值，随后释放 code.elf：
+     输入钩子常驻在 tcc.elf 中（OS UI 线程可能阻塞在钩子里，所以
+     tcc.elf 永不释放，靠 tcc.slot 跨运行复用，见下文“常驻 TCC”）。
+
+内存账（每轮“编译+运行”都应回到同一水位；见 README「内存」一节）：
+  * tcc.elf 映像（~725KB）+ 其 shellcode 加载器：只在 tcc.slot 失效时
+    分配一次，之后常驻复用——绝不能每轮重新加载（旧版 tcc.slot 的大小
+    校验永远不通过，正是“每轮掉 ~0.71MB”的根因）；
+  * argv/config、code.elf 映像、code.elf 的加载器与路径缓冲：本轮释放；
+  * code.elf 的 16KB 程序栈：由 hp_entry 退出时释放（hp_rt.c）。
 
 固件说明（HP Prime G1）：
   * 系统调用经 push{r0}; push{lr}; svc N（处理程序经压栈的 LR 返回）；
@@ -338,11 +345,12 @@ class ShellcodeElfLoader:
         self.loaded_elf_base = (raw + 15) & ~7
         p_log("[*] Allocated Target Memory at: 0x{:08X} (raw 0x{:08X}, 8-aligned)".format(
             self.loaded_elf_base, raw))
-        if self.loaded_elf_base == 0:
-            p_error("[-] Target malloc failed")
-            return 0, 0
         path_bytes = str_to_utf16le_bytes("C:\\DATA\\primetcc.hpappdir\\" + filename)
         path_addr = self.dbg.call(ADDR_MALLOC, len(path_bytes))
+        if path_addr == 0:
+            p_error("[-] Target malloc failed (path)")
+            self.free_image()
+            return 0, 0
         self.dbg.write_mem_bytes(path_addr, path_bytes)
         try:
             self.entry_point = self.dbg.call(self.loader_addr, path_addr,
@@ -350,6 +358,7 @@ class ShellcodeElfLoader:
             p_log("[+] Shellcode returned Entry Point: 0x{:08X}".format(self.entry_point))
             if self.entry_point == 0 or self.entry_point < 0x30000000:
                 p_error("[-] Loading failed")
+                self.free_image()       # 失败也要归还映像缓冲
                 return 0, 0
             # MicroPython 无法打开 C:\... 绝对路径；传相对文件名
             # （与本文件里其它 uio.FileIO 同样的规则）
@@ -360,11 +369,15 @@ class ShellcodeElfLoader:
             if path_addr:
                 self.dbg.call(ADDR_FREE, path_addr)
 
-    def unload(self):
+    def free_image(self):
+        """只释放 ELF 映像缓冲（保留 shellcode 加载器）。"""
         if self.loaded_elf_raw:
             self.dbg.call(ADDR_FREE, self.loaded_elf_raw)
             self.loaded_elf_raw = 0
             self.loaded_elf_base = 0
+
+    def unload(self):
+        self.free_image()
         if self.loader_addr:
             self.dbg.call(ADDR_FREE, self.loader_addr)
             self.loader_addr = 0
@@ -388,20 +401,36 @@ class LogReader:
     """把 C 侧的 PRIMELOG 环（魔数 "PRIMELOG"，int count，
     char data[RING]）流式回显到控制台。color_fn 选择文本颜色
     （p_log = 灰色信息，p_out = 蓝色用户输出）；classify 把 TCC
-    编译器错误/警告行标为红/橙。"""
-    def __init__(self, dbg, log_addr, color_fn=p_log, classify=False):
+    编译器错误/警告行标为红/橙。
+
+    start：从环的哪个累计计数开始读。常驻的 tcc.elf 跨运行复用同一个
+    环，count 是累计值——必须从“本轮开始前”的 head 读起（见
+    LogReader.head），否则会把上一轮的输出连同其 TCC_DONE 标记再读
+    一遍，main.py 会在本轮编译尚未结束时就误判“已完成”。"""
+    def __init__(self, dbg, log_addr, color_fn=p_log, classify=False, start=0):
         self.dbg = dbg
         self.addr = log_addr
-        self.local = 0
+        self.local = start
         self.ring = 32768
         self.pend = ""     # 彩色流式回显的部分行缓冲
         self.color_fn = color_fn
         self.classify = classify
 
+    @staticmethod
+    def head(dbg, log_addr):
+        """环当前的累计写入计数（int count，位于魔数之后）。"""
+        if not log_addr:
+            return 0
+        return struct.unpack("<I", dbg.read_mem(log_addr + 8, 4))[0]
+
     def process(self):
         if not self.addr:
             return
-        head = struct.unpack("<I", self.dbg.read_mem(self.addr + 8, 4))[0]
+        head = LogReader.head(self.dbg, self.addr)
+        if head < self.local:
+            self.local = head           # 环被重新装载/计数复位
+        if head - self.local > self.ring:
+            self.local = head - self.ring   # 落后超过一整圈：旧内容已被覆盖
         if head > self.local:
             n = head - self.local
             pos = self.local % self.ring
@@ -504,18 +533,37 @@ def _parse_rt_ret(text):
 
 
 # ---------------------------------------------------------------------------
-# 常驻 TCC（tcc.slot）：把 ~675KB 的 tcc.elf 映像 + shellcode 加载器在多次
-# 运行间保留在固件内存中，使反复的“编译+运行”不再抖动固件堆（README 中
-# 的“跑 5-9 次后崩溃”正是这种抖动：每次运行在小的共享堆上
-# malloc/free 约 900KB）。
+# 常驻 TCC（tcc.slot）：tcc.elf 映像（约 725KB，max p_vaddr+p_memsz）+
+# shellcode 加载器只加载一次，之后跨运行复用。两个原因：
+#   1. 常驻输入钩子在 tcc.elf 里：OS UI 线程可能正阻塞在钩子代码中，
+#      tcc.elf 一旦加载就**永不能释放**；
+#   2. 因此每轮重新加载 = 每轮泄漏一整份映像。
 #
-# 槽文件（20 字节，<IIIII）：loader_addr, base, size, entry_point, log_addr。
-# 重启或堆复用会使常驻映像失效，因此复用前我们校验 shellcode 加载器的
-# 第一条指令、base 处的 ELF 魔数，以及常驻映像大小与磁盘上的 tcc.elf
-# 一致（重新部署后大小不同的 tcc.elf 绝不能被跳过——例如带常驻钩子的
-# 构建比上一个大了 3KB）。
+# 根因（已修复）：旧版槽里存的是 loaded_elf_size（**内存映像**大小，
+# 742196），复用时却与 _tcc_file_size()（**磁盘文件**大小，867452，含调试
+# 信息）比较——两者永不相等，槽从未被复用，每轮都重新 malloc 一份
+# tcc.elf + 加载器且旧的永不释放：每轮固定掉 ~0.71MB（README 记录的数字），
+# 几轮后固件堆耗尽（“跑 5-9 次后崩溃”）。test_main_slot.py 手工把 SIZE
+# 写成文件长度，从没走过 load_elf -> save -> load 的真实往返，所以没测出来。
+#
+# 槽文件（32 字节，<8I）：
+#   magic, state, loader_addr, base, mem_size, file_size, entry, log_addr
+# state = BUSY 在 TCC 运行前写入，main.py 收尾（finally）时改回 IDLE。
+# 下次运行看到 BUSY = 上一轮没走到收尾（崩溃/重启，或 TCC 超时仍在跑），
+# 此时常驻映像不可信（重启后那块内存已回到固件堆），必须重新加载。
+# 复用前还校验：磁盘 tcc.elf 的文件大小与内存映像大小都未变（重新部署），
+# 常驻映像开头的 ELF 头 + 程序头与磁盘文件逐字节一致，加载器第一条指令、
+# PRIMELOG 魔数仍在。
+# 局限：计算器在两次运行**之间**被复位（非运行中崩溃）且 RAM 内容恰好
+# 保留时，上述校验可能误通过；遇到可疑情况调用 main.reset_tcc()。
 # ---------------------------------------------------------------------------
 TCC_SLOT = "tcc.slot"
+SLOT_MAGIC = 0x32534354          # b"TCS2"（小端）；旧的 20 字节槽一律作废
+SLOT_FMT = "<IIIIIIII"
+SLOT_LEN = 32
+SLOT_IDLE = 0
+SLOT_BUSY = 1
+LOADER_MAGIC = b"\x0b\x00\x00\xea"   # shellcode 第一条指令：b +0x2c
 
 
 def _tcc_file_size():
@@ -527,30 +575,63 @@ def _tcc_file_size():
         return 0
 
 
+def _tcc_elf_header():
+    """磁盘 tcc.elf 的 ELF 头 + 程序头字节（加载后原样位于 base，
+    不受重定位影响），用来确认常驻映像就是这份文件。"""
+    try:
+        with uio.FileIO("tcc.elf", "rb") as f:
+            ehdr = f.read(52)
+            if len(ehdr) < 52 or ehdr[0:4] != b"\x7fELF":
+                return b""
+            e_phoff = struct.unpack_from("<I", ehdr, 28)[0]
+            e_phentsize = struct.unpack_from("<H", ehdr, 42)[0]
+            e_phnum = struct.unpack_from("<H", ehdr, 44)[0]
+            n = min(e_phoff + e_phentsize * e_phnum, 512)
+            f.seek(0)
+            return f.read(n)
+    except Exception:
+        return b""
+
+
 def _slot_load(dbg, loader):
-    """复用上一次运行的常驻 tcc.elf，或返回 None 表示重新加载
-    （随后保存槽）。"""
+    """复用上一次运行的常驻 tcc.elf：返回 (entry, log_addr)；
+    返回 None 表示必须重新加载。"""
     try:
         with uio.FileIO(TCC_SLOT, "rb") as f:
-            b = f.read(20)
+            b = f.read(SLOT_LEN)
     except Exception:
         return None                      # 尚无槽：首次运行
     try:
-        if len(b) < 20:
-            return None
-        la, base, size, entry, log_addr = struct.unpack("<IIIII", b)
-        if min(la, base, entry, log_addr) < 0x30000000:
-            return None
-        if size != _tcc_file_size():     # 磁盘上的 tcc.elf 大小已变
-            return None
-        if dbg.read_mem(la, 4) != b"\x0b\x00\x00\xea":  # b +0x2c (loader)
-            return None
-        if dbg.read_mem(base, 4) != b"\x7fELF":          # ELF magic
+        if len(b) < SLOT_LEN:
+            why = "old slot format"
+        else:
+            (magic, state, la, base, mem_size, file_size, entry,
+             log_addr) = struct.unpack(SLOT_FMT, b)
+            why = None
+            if magic != SLOT_MAGIC:
+                why = "bad slot magic"
+            elif state != SLOT_IDLE:
+                why = "previous run did not finish (crash/restart?)"
+            elif min(la, base, entry, log_addr) < 0x30000000:
+                why = "bad addresses"
+            elif file_size != _tcc_file_size() or \
+                    mem_size != ElfTools.get_elf_memory_size("tcc.elf"):
+                why = "tcc.elf on disk changed"
+            elif dbg.read_mem(la, 4) != LOADER_MAGIC:
+                why = "loader shellcode gone"
+            else:
+                hdr = _tcc_elf_header()
+                if not hdr or dbg.read_mem(base, len(hdr)) != hdr:
+                    why = "resident image does not match tcc.elf"
+                elif dbg.read_mem(log_addr, 8) != b"PRIMELOG":
+                    why = "PRIMELOG ring gone"
+        if why:
+            p_log("[*] tcc.slot not reused (%s); loading tcc.elf" % why)
             return None
         loader.loader_addr = la
-        loader.loaded_elf_raw = 0       # 不要释放外部指针
+        loader.loaded_elf_raw = 0       # 常驻映像：绝不释放
         loader.loaded_elf_base = base
-        loader.loaded_elf_size = size
+        loader.loaded_elf_size = mem_size
         loader.entry_point = entry
         p_log("[+] reusing resident tcc.elf at 0x{:08X} (tcc.slot)".format(base))
         return entry, log_addr
@@ -559,31 +640,43 @@ def _slot_load(dbg, loader):
         return None
 
 
-def _slot_save(loader, log_addr):
+def _slot_save(loader, log_addr, state=SLOT_IDLE, quiet=False):
     try:
-        b = struct.pack("<IIIII", loader.loader_addr, loader.loaded_elf_base,
-                        loader.loaded_elf_size, loader.entry_point, log_addr)
+        b = struct.pack(SLOT_FMT, SLOT_MAGIC, state, loader.loader_addr,
+                        loader.loaded_elf_base, loader.loaded_elf_size,
+                        _tcc_file_size(), loader.entry_point, log_addr)
         with uio.FileIO(TCC_SLOT, "wb") as f:
             f.write(b)
-        p_log("[+] tcc.slot saved (tcc.elf stays resident)")
+        if not quiet:
+            p_log("[+] tcc.slot saved (tcc.elf stays resident)")
+        return True
     except Exception as e:
         p_warning("[!] could not write tcc.slot: %r" % (e,))
+        return False
+
+
+def _remove_slot():
+    """静默删除 tcc.slot；返回是否删掉了文件。"""
+    try:
+        import os as _os
+        _os.remove(TCC_SLOT)
+        return True
+    except Exception:
+        try:
+            uio.remove(TCC_SLOT)
+            return True
+        except Exception:
+            return False
 
 
 def reset_tcc():
     """删除 tcc.slot：下次运行会重新分配并重新加载 tcc.elf。
     （旧的常驻映像会留在固件内存里直到计算器复位——删槽只是阻止它
-    再被复用。）"""
-    try:
-        import os as _os
-        _os.remove(TCC_SLOT)
-    except Exception:
-        try:
-            uio.remove(TCC_SLOT)
-        except Exception:
-            p_log("[!] no tcc.slot to remove")
-            return
-    p_log("[+] tcc.slot removed; next run reloads tcc.elf")
+    再被复用；所以只在怀疑常驻映像已损坏时使用。）"""
+    if _remove_slot():
+        p_log("[+] tcc.slot removed; next run reloads tcc.elf")
+    else:
+        p_log("[!] no tcc.slot to remove")
 
 
 # C 运行时把诊断写到应用目录的绝对路径
@@ -726,9 +819,14 @@ def compile_and_run(source_text=None, source_file=None):
 
     dbg = None
     loader = None
+    loader2 = None
     cfg_b = None
     _run_ok = False
+    _prog_started = False  # 是否已跳进用户程序入口
     _prog_ok = False   # 用户程序本身是否完整跑完
+    _tcc_running = False   # TCC 线程已启动但尚未报告 TCC_DONE
+    _slot_busy = False     # tcc.slot 已标记 BUSY，收尾时需改回 IDLE
+    _slot_log_addr = 0
     STEP = "init"
     try:
         STEP = "debug interface"
@@ -777,30 +875,42 @@ def compile_and_run(source_text=None, source_file=None):
                 pass
         STEP = "load tcc.elf"
 
-        # 2. 加载 TCC 本体——tcc.slot 有效时跨运行常驻
+        # 2. 加载 TCC 本体——tcc.slot 有效时跨运行常驻（每轮重新加载
+        #    就是每轮泄漏一份 ~725KB 映像，见上文“常驻 TCC”）
         loader = ShellcodeElfLoader(dbg)
         slot = _slot_load(dbg, loader)
         if slot is not None:
             entry, log_addr = slot
         else:
+            _remove_slot()      # 失效的槽不留：加载中途崩溃也不会被误用
             if not loader.upload_loader():
                 return
             entry, log_addr = loader.load_elf("tcc.elf")
             if not entry:
                 p_error("[-] failed to load tcc.elf")
+                loader.unload()     # 加载失败：映像与加载器都归还
                 return
-            _slot_save(loader, log_addr)
+        # 本轮开始前标记 BUSY；收尾（finally）再改回 IDLE。若本轮崩溃/
+        # 重启，下次运行据此知道常驻映像不可信。
+        _slot_log_addr = log_addr
+        _slot_busy = _slot_save(loader, log_addr, SLOT_BUSY,
+                                quiet=slot is not None)
 
         # 3. 用编译命令行运行 TCC，并流式回显其日志
         STEP = "run TCC"
         cfg_b = ConfigBuilder(dbg)
         cfg_addr = cfg_b.build(tcc_argv())
         p_log("[*] starting TCC...")
+        # 常驻映像的 PRIMELOG 计数跨运行累计：先记下本轮起点，否则会读到
+        # 上一轮的 TCC_DONE 而提前收工
+        log_start = LogReader.head(dbg, log_addr)
         # 入口立即返回；TCC 在固件线程上运行，
         # main.py 轮询 PRIMELOG 环直到看到 TCC_DONE:<code>
+        _tcc_running = True
         ret = dbg.call(entry, cfg_addr, 0)
         p_log("[+] entry returned: 0x{:08X}".format(ret))
-        reader = LogReader(dbg, log_addr, color_fn=p_log, classify=True)
+        reader = LogReader(dbg, log_addr, color_fn=p_log, classify=True,
+                           start=log_start)
         t0 = hpprime.ticks()
         exit_code = None
         text = ""
@@ -822,6 +932,7 @@ def compile_and_run(source_text=None, source_file=None):
                         exit_code = int(num) if num else 0
                     except Exception:
                         exit_code = 0
+                    _tcc_running = False    # TCC 线程已结束
                     break
             if hpprime.ticks() - t0 > 120000:
                 p_warning("\n[!] timeout waiting for TCC")
@@ -888,6 +999,7 @@ def compile_and_run(source_text=None, source_file=None):
         p_log("[*] running user program (input state 0x{:08X})..."
               .format(state_addr))
         reader2 = LogReader(dbg, log_addr2, color_fn=p_out, classify=False)
+        _prog_started = True
         ret2 = dbg.call(entry2, state_addr, 0)
         # M0：Python 重新获得控制权——若重启后 crash.log 中缺少这行，
         # 说明崩溃发生在 hp_entry 的 'bx lr' 与这里之间（固件侧），
@@ -950,8 +1062,19 @@ def compile_and_run(source_text=None, source_file=None):
                 pass
         if not _prog_ok:
             _append_trace(b"M2 cfg-freed\n")
-        # tcc.elf 故意保持常驻（tcc.slot），使反复运行
-        # 不再抖动固件堆；这里无需卸载。
+        # code.elf 的映像与加载器：任何提前返回/异常路径都要归还（输入钩子
+        # 常驻在 tcc.elf，code.elf 没有被 OS 线程引用）。唯一例外：已跳进
+        # 用户程序但 dbg.call 没有正常返回——此时程序状态未知，宁可泄漏。
+        if loader2 is not None and (_prog_ok or not _prog_started):
+            try:
+                loader2.unload()
+            except Exception:
+                pass
+        # tcc.elf 故意保持常驻（tcc.slot）：只把槽改回 IDLE 供下轮复用。
+        # TCC 线程若仍在运行（超时/中断），保持 BUSY——下轮重新加载一份，
+        # 绝不能让两个 TCC 实例共用同一份全局状态。
+        if _slot_busy and not _tcc_running and loader is not None:
+            _slot_save(loader, _slot_log_addr, SLOT_IDLE, quiet=True)
         if not _prog_ok:
             _append_trace(b"M3 tcc-kept-resident\n")
         if dbg is not None:
