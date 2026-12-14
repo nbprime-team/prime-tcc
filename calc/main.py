@@ -1,36 +1,11 @@
-"""
-main.py —— primetcc（HP Prime 上的 TCC）计算器端启动器。
-
-在计算器（MicroPython）上运行：
-    >>> import main
-
-流程：
-  1. 从本文件读取 C 源码（PRIME-C-CODE 标记之间），或从
-     `main.compile_file("test.c")` 指定的文件读取。
-  2. 写入 C:\\DATA\\primetcc.hpappdir\\code.c
-  3. 用 shellcode 加载器装载 puredoom 风格的 tcc.elf，并以配置
-     {magic, argc, argv} 调用其入口，使 TCC 把
-         code.c  ->  code.elf
-     （如今在计算器上只编译用户源码；运行时
-     hp_rt/hp_gfx/hp_input/hp_math/hp_string 已预编译为 rt_core.o，
-     并与 rt_svc.o / rt_aeabi.o / rt_math.o 一起链接）。
-  4. TCC 运行期间流式回显其 PRIMELOG 输出。
-  5. 若产出了 code.elf，则加载并运行它（入口 hp_entry，纯透传到
-     main()），并打印其 PRIMELOG 输出与返回值。code.elf 故意不在退出
-     时释放：OS UI 线程随时可能阻塞在输入钩子里，释放会导致下次按键
-     时计算器崩溃（已硬件验证）。
-
-固件说明（HP Prime G1）：
-  * 系统调用经 push{r0}; push{lr}; svc N（处理程序经压栈的 LR 返回）；
-    同一约定见 DOOM/PureDOOM 移植。
-  * 固件 API 表基址 0x307FBCAC（id 0x10037 = malloc，0x1003a = free）。
-"""
 import ustruct as struct
 import uio
 import hpprime
 
-# 彩色控制台辅助（moreprint.py，用户提供）。在宿主 / moreprint 缺失时
-# 退回普通 print，使一切仍可工作。
+SOURCE_FILE = ""
+SOURCE_TEXT = ""
+AUTO_RUN = False
+
 try:
     from moreprint import p_log, p_warning, p_error, p_pass, p_out
 except Exception:
@@ -45,24 +20,45 @@ except Exception:
     def p_out(text):
         print(text)
 
-
 def decode_bytes(b):
-    """MicroPython 的 bytes.decode 可能不支持 errors= 参数。"""
     try:
         return b.decode("utf-8")
     except Exception:
         return "".join(chr(x) for x in b)
 
-# ---------------------------------------------------------------------------
-# 固件调试接口 + shellcode ELF 加载器（与 DOOM 移植相同）
-# ---------------------------------------------------------------------------
+def _safe_text(s):
+    out = ""
+    for ch in str(s):
+        o = ord(ch)
+        if o < 32 or o == 127:
+            out += " "
+        else:
+            out += ch
+    out = out.strip()
+    if len(out) > 160:
+        out = out[:160]
+    return out
+
+def _err_text(e):
+    try:
+        a = getattr(e, "args", None)
+        if a:
+            return _safe_text(a[0])
+    except Exception:
+        pass
+    try:
+        return _safe_text(e)
+    except Exception:
+        return "error"
+
 class PrimeDebug:
-    def __init__(self, filename="debug"):
+    def __init__(self, filename="debug", quiet=False):
         try:
             self.f = uio.FileIO("debug")
         except Exception:
             self.f = open(filename, "rb")
-        p_log("[+] Debug interface opened.")
+        if not quiet:
+            p_log("[+] Debug interface opened.")
 
     def close(self):
         if self.f:
@@ -90,7 +86,6 @@ class PrimeDebug:
             val = struct.unpack("<I", data[i:i + 4])[0]
             self.write_mem(addr + i, val)
 
-
 BASE = 0x307FBCAC
 
 def get_addr(int_id):
@@ -98,12 +93,11 @@ def get_addr(int_id):
 
 ADDR_MALLOC = get_addr(0x10037)
 ADDR_FREE = get_addr(0x1003A)
-
+ADDR_WREMOVE = get_addr(0x10274)
 
 class ElfTools:
     @staticmethod
     def get_elf_memory_size(filename):
-        """读取 ELF 头，算出映像总大小（max p_vaddr+p_memsz）"""
         required_size = 0
         try:
             with uio.FileIO(filename, "rb") as f:
@@ -125,24 +119,12 @@ class ElfTools:
                         if end > required_size:
                             required_size = end
         except Exception as e:
-            p_error("[-] Error parsing ELF: " + str(e))
+            p_error("[-] Error parsing ELF: " + _err_text(e))
             return 0
         return (required_size + 3) & ~3
 
     @staticmethod
     def patch_shared_relocs(filename):
-        """把 TCC 为非 static 文件作用域变量引用生成的符号型重定位
-        （R_ARM_ABS32=2 / REL32=3）转换为 R_ARM_RELATIVE（23），并把符号值
-        折入 addend。
-
-        计算器上的 shellcode 加载器（以及模拟器）只应用 R_ARM_RELATIVE；
-        符号型条目会被静默跳过，于是保存 &global 的字面量保持为 0，首次
-        访问即崩溃（现象：'int board[8];' 会让计算器重启，而
-        'static int board[8];' 正常）。
-        ARM ABS32：final = S + A。RELATIVE：final = base + word。
-        把 S 折进该字（word += st_value）并切换类型，加载器就会恰好施加
-        base + S + A。逐字节精确：只改写被触及的条目/字（code.elf 约
-        200KB）。"""
         try:
             with uio.FileIO(filename, "rb") as f:
                 ehdr = f.read(52)
@@ -176,12 +158,12 @@ class ElfTools:
                         break
                     tags[tag] = val
                 if 17 not in tags or 18 not in tags or 6 not in tags:
-                    return 0            # DT_REL / DT_RELSZ / DT_SYMTAB
+                    return 0
                 rel_off, rel_sz = tags[17], tags[18]
                 sym_off = tags[6]
                 syment = tags.get(11, 16)
         except Exception as e:
-            p_warning("[!] reloc scan failed: " + str(e))
+            p_warning("[!] reloc scan failed: " + _err_text(e))
             return 0
 
         def vma2file(v):
@@ -202,7 +184,7 @@ class ElfTools:
                 idx = r_info >> 8
                 if rtype == 23 or idx == 0:
                     continue
-                if rtype not in (2, 3):      # 仅 ABS32 / REL32
+                if rtype not in (2, 3):
                     p_warning("[!] unhandled reloc type %d at 0x%06X"
                               % (rtype, r_off))
                     continue
@@ -229,7 +211,6 @@ class ElfTools:
                             f.seek(pos)
                             f.write(blob)
                 except Exception:
-                    # 固件拒绝更新模式：重写整个文件
                     with uio.FileIO(filename, "rb") as f:
                         buf = bytearray(f.read())
                     for pos, blob in updates:
@@ -237,7 +218,7 @@ class ElfTools:
                     with uio.FileIO(filename, "wb") as f:
                         f.write(buf)
         except Exception as e:
-            p_error("[-] reloc patch failed: " + str(e))
+            p_error("[-] reloc patch failed: " + _err_text(e))
             return 0
         if patched:
             p_log("[*] fixed %d global-symbol reference(s) "
@@ -246,9 +227,6 @@ class ElfTools:
 
     @staticmethod
     def find_magic_addr(filename, magic, loaded_base):
-        """在已加载的映像中定位魔数字符串，按 4KB 分块读取 ELF
-        （不整读文件；只用相对路径）。运行时地址 =
-        base + p_vaddr + (magic_file_offset - p_offset)。"""
         try:
             with uio.FileIO(filename, "rb") as f:
                 ehdr = f.read(52)
@@ -268,7 +246,7 @@ class ElfTools:
                         segs.append((struct.unpack_from("<I", ph, 4)[0],
                                      struct.unpack_from("<I", ph, 8)[0],
                                      struct.unpack_from("<I", ph, 16)[0]))
-                # 以 7 字节重叠分块扫描，适配 8 字节魔数
+
                 f.seek(0)
                 pos = 0
                 carry = b""
@@ -288,12 +266,11 @@ class ElfTools:
                     carry = window[-7:]
                     pos += len(chunk)
         except Exception as e:
-            p_error("[-] find_magic: " + str(e))
+            p_error("[-] find_magic: " + _err_text(e))
             return 0
 
     @staticmethod
     def find_primerlog_addr(filename, loaded_base):
-        """在已加载的映像中定位 PRIMELOG 环。"""
         return ElfTools.find_magic_addr(filename, b"PRIMELOG", loaded_base)
 class ShellcodeElfLoader:
     def __init__(self, dbg):
@@ -303,7 +280,23 @@ class ShellcodeElfLoader:
         self.loaded_elf_raw = 0
         self.loaded_elf_size = 0
         self.entry_point = 0
-        self.loader_code = b'\x0b\x00\x00\xea\x04\x00-\xe5\x04\xe0-\xe5o\x02\x01\xef\x04\x00-\xe5\x04\xe0-\xe5\xca\x00\x01\xef\x04\x00-\xe5\x04\xe0-\xe5\xd4\x00\x01\xef\x04\x00-\xe5\x04\xe0-\xe5\xcf\x00\x01\xefh2\x9f\xe5\xf0O-\xe9\x030\x8f\xe0\x00 \xa0\xe1\x01`\xa0\xe1\x03\x00\x93\xe8d\xd0M\xe2\x04\x00\x8d\xe5\xb8\x10\xcd\xe1\x02\x00\xa0\xe1\x04\x10\x8d\xe2\xe7\xff\xff\xeb\x00@P\xe2s\x00\x00\n\x040\xa0\xe1\x01 \xa0\xe34\x10\xa0\xe3,\x00\x8d\xe2\xe6\xff\xff\xeb\x01\x00P\xe3j\x00\x00\x1a\xbc"\xdd\xe1\x142\x9f\xe5\x03\x00R\xe1f\x00\x00\x1aH\x10\x9d\xe5\x00 \xa0\xe3\x04\x00\xa0\xe1\xdf\xff\xff\xeb\xb85\xdd\xe1\x00\x00S\xe3x\x00\x00\n\x00P\xa0\xe3\x05p\xa0\xe1\x0c\xa0\x8d\xe2\x04\x00\x00\xea\xb85\xdd\xe1\x02\x00[\xe3\x14p\x9d\x05\x05\x00S\xe1\x19\x00\x00\xda\x040\xa0\xe1\x01 \xa0\xe3 \x10\xa0\xe3\n\x00\xa0\xe1\xcb\xff\xff\xeb\x0c\xb0\x9d\xe5\x01P\x85\xe2\x01\x00[\xe3\xf1\xff\xff\x1a\x1c0\x9d\xe5\x14\x80\x9d\xe5H\x90\x9d\xe5\x00\x00S\xe3\x08\x80\x86\xe0\x85\x92\x89\xe0K\x00\x00\x1a  \x9d\xe5\x03\x00R\xe1U\x00\x00\x8a\t\x10\xa0\xe1\x00 \xa0\xe3\x04\x00\xa0\xe1\xbc\xff\xff\xeb\xb85\xdd\xe1\x05\x00S\xe1\xe5\xff\xff\xca\x04\x00\xa0\xe1\xb1\xff\xff\xeb\x00\x00W\xe3/\x00\x00\n\x070\x96\xe7\x07p\x86\xe0\x00\x00S\xe3+\x00\x00\n\x00 \xa0\xe3\x08\xc0\xa0\xe3\x02\x00\xa0\xe1\x02\xe0\xa0\xe1\x11\x00S\xe3\x04\xe0\x97\x05\x04\x00\x00\n\x12\x00S\xe3\x04\x00\x97\x05\x01\x00\x00\n\x13\x00S\xe3\x04\xc0\x97\x05\x080\xb7\xe5\x01 \x82\xe2\x00\x00S\xe3d\x00R\x13\x01\x10\xa0\x13\x00\x10\xa0\x03\xf0\xff\xff\x1a\x00\x00^\xe3\x00\x00P\x13\x15\x00\x00\n\x00\x00\\\xe3\x08\xc0\xa0\x03\x0c\x00P\xe1\x11\x00\x00:\x0c\x00@\xe0\x00\x00\\\xe1\x01\x10\x81\xe2\xfb\xff\xff\x9a\x00\x00Q\xe3\x0b\x00\x00\n\x81\x11\x86\xe0\x0e0\x86\xe0\x0e\x10\x81\xe0\x04 \xd3\xe5\x080\x83\xe2\x17\x00R\xe3\x08\x00\x13\x05\x00 \x96\x07\x02 \x86\x00\x00 \x86\x07\x01\x00S\xe1\xf6\xff\xff\x1a\x000\xa0\xe3~\xff\x17\xee\xfd\xff\xff\x1a\x9a?\x07\xee\x15?\x07\xeeD0\x9d\xe5\x03\x00\x86\xe0d\xd0\x8d\xe2\xf0\x8f\xbd\xe8\x04\x00\xa0\xe1t\xff\xff\xeb\x00\x00\xa0\xe3d\xd0\x8d\xe2\xf0\x8f\xbd\xe8\x10\x10\x9d\xe5\x00 \xa0\xe3\x04\x00\xa0\xe1s\xff\xff\xeb\x1c \x9d\xe5\x040\xa0\xe1\x0b\x10\xa0\xe1\x08\x00\xa0\xe1k\xff\xff\xeb\x1c0\x9d\xe5  \x9d\xe5\x03\x00R\xe1\xa9\xff\xff\x9a\x030\x88\xe0\x02\x80\x88\xe0\x00 \xa0\xe3\x01 \xc3\xe4\x08\x00S\xe1\xfc\xff\xff\x1a\xa2\xff\xff\xea\x04\x00\xa0\xe1[\xff\xff\xeb\xda\xff\xff\xeah\x02\x00\x00\x7fE\x00\x00r\x00b\x00\x00\x00'
+        self.loader_code = (
+            b"\x0b\x00\x00\xea\x04\x00\x2d\xe5\x04\xe0\x2d\xe5\x6f\x02\x01\xef\x04\x00\x2d\xe5\x04\xe0\x2d\xe5\xca\x00\x01\xef\x04\x00\x2d\xe5\x04\xe0\x2d\xe5\xd4\x00\x01\xef\x04\x00\x2d\xe5\x04\xe0\x2d\xe5"
+            b"\xcf\x00\x01\xef\x68\x32\x9f\xe5\xf0\x4f\x2d\xe9\x03\x30\x8f\xe0\x00\x20\xa0\xe1\x01\x60\xa0\xe1\x03\x00\x93\xe8\x64\xd0\x4d\xe2\x04\x00\x8d\xe5\xb8\x10\xcd\xe1\x02\x00\xa0\xe1\x04\x10\x8d\xe2"
+            b"\xe7\xff\xff\xeb\x00\x40\x50\xe2\x73\x00\x00\x0a\x04\x30\xa0\xe1\x01\x20\xa0\xe3\x34\x10\xa0\xe3\x2c\x00\x8d\xe2\xe6\xff\xff\xeb\x01\x00\x50\xe3\x6a\x00\x00\x1a\xbc\x22\xdd\xe1\x14\x32\x9f\xe5"
+            b"\x03\x00\x52\xe1\x66\x00\x00\x1a\x48\x10\x9d\xe5\x00\x20\xa0\xe3\x04\x00\xa0\xe1\xdf\xff\xff\xeb\xb8\x35\xdd\xe1\x00\x00\x53\xe3\x78\x00\x00\x0a\x00\x50\xa0\xe3\x05\x70\xa0\xe1\x0c\xa0\x8d\xe2"
+            b"\x04\x00\x00\xea\xb8\x35\xdd\xe1\x02\x00\x5b\xe3\x14\x70\x9d\x05\x05\x00\x53\xe1\x19\x00\x00\xda\x04\x30\xa0\xe1\x01\x20\xa0\xe3\x20\x10\xa0\xe3\x0a\x00\xa0\xe1\xcb\xff\xff\xeb\x0c\xb0\x9d\xe5"
+            b"\x01\x50\x85\xe2\x01\x00\x5b\xe3\xf1\xff\xff\x1a\x1c\x30\x9d\xe5\x14\x80\x9d\xe5\x48\x90\x9d\xe5\x00\x00\x53\xe3\x08\x80\x86\xe0\x85\x92\x89\xe0\x4b\x00\x00\x1a\x20\x20\x9d\xe5\x03\x00\x52\xe1"
+            b"\x55\x00\x00\x8a\x09\x10\xa0\xe1\x00\x20\xa0\xe3\x04\x00\xa0\xe1\xbc\xff\xff\xeb\xb8\x35\xdd\xe1\x05\x00\x53\xe1\xe5\xff\xff\xca\x04\x00\xa0\xe1\xb1\xff\xff\xeb\x00\x00\x57\xe3\x2f\x00\x00\x0a"
+            b"\x07\x30\x96\xe7\x07\x70\x86\xe0\x00\x00\x53\xe3\x2b\x00\x00\x0a\x00\x20\xa0\xe3\x08\xc0\xa0\xe3\x02\x00\xa0\xe1\x02\xe0\xa0\xe1\x11\x00\x53\xe3\x04\xe0\x97\x05\x04\x00\x00\x0a\x12\x00\x53\xe3"
+            b"\x04\x00\x97\x05\x01\x00\x00\x0a\x13\x00\x53\xe3\x04\xc0\x97\x05\x08\x30\xb7\xe5\x01\x20\x82\xe2\x00\x00\x53\xe3\x64\x00\x52\x13\x01\x10\xa0\x13\x00\x10\xa0\x03\xf0\xff\xff\x1a\x00\x00\x5e\xe3"
+            b"\x00\x00\x50\x13\x15\x00\x00\x0a\x00\x00\x5c\xe3\x08\xc0\xa0\x03\x0c\x00\x50\xe1\x11\x00\x00\x3a\x0c\x00\x40\xe0\x00\x00\x5c\xe1\x01\x10\x81\xe2\xfb\xff\xff\x9a\x00\x00\x51\xe3\x0b\x00\x00\x0a"
+            b"\x81\x11\x86\xe0\x0e\x30\x86\xe0\x0e\x10\x81\xe0\x04\x20\xd3\xe5\x08\x30\x83\xe2\x17\x00\x52\xe3\x08\x00\x13\x05\x00\x20\x96\x07\x02\x20\x86\x00\x00\x20\x86\x07\x01\x00\x53\xe1\xf6\xff\xff\x1a"
+            b"\x00\x30\xa0\xe3\x7e\xff\x17\xee\xfd\xff\xff\x1a\x9a\x3f\x07\xee\x15\x3f\x07\xee\x44\x30\x9d\xe5\x03\x00\x86\xe0\x64\xd0\x8d\xe2\xf0\x8f\xbd\xe8\x04\x00\xa0\xe1\x74\xff\xff\xeb\x00\x00\xa0\xe3"
+            b"\x64\xd0\x8d\xe2\xf0\x8f\xbd\xe8\x10\x10\x9d\xe5\x00\x20\xa0\xe3\x04\x00\xa0\xe1\x73\xff\xff\xeb\x1c\x20\x9d\xe5\x04\x30\xa0\xe1\x0b\x10\xa0\xe1\x08\x00\xa0\xe1\x6b\xff\xff\xeb\x1c\x30\x9d\xe5"
+            b"\x20\x20\x9d\xe5\x03\x00\x52\xe1\xa9\xff\xff\x9a\x03\x30\x88\xe0\x02\x80\x88\xe0\x00\x20\xa0\xe3\x01\x20\xc3\xe4\x08\x00\x53\xe1\xfc\xff\xff\x1a\xa2\xff\xff\xea\x04\x00\xa0\xe1\x5b\xff\xff\xeb"
+            b"\xda\xff\xff\xea\x68\x02\x00\x00\x7f\x45\x00\x00\x72\x00\x62\x00\x00\x00"
+        )
 
     def upload_loader(self):
         size = len(self.loader_code)
@@ -319,17 +312,12 @@ class ShellcodeElfLoader:
         return True
 
     def load_elf(self, filename):
-        """上传 shellcode 加载器，然后把 ELF 载入 malloc 的缓冲。
-        返回 (entry_point, log_ring_addr)。"""
         mem_size = ElfTools.get_elf_memory_size(filename)
         p_log("[*] ELF requires memory: {} bytes".format(mem_size))
         if mem_size == 0:
             return 0, 0
         self.loaded_elf_size = mem_size
-        # 关键：固件 malloc 只保证 4 字节对齐，而映像包含用 LDRD/STRD
-        # 访问的 8 字节对齐数据（栈顶、long long / double 全局变量）。
-        # ARM926EJ-S 上非对齐双字访问会 trap，因此把映像基址对齐到 8
-        # （保留原始指针供 free() 使用）。
+
         raw = self.dbg.call(ADDR_MALLOC, mem_size + 16)
         if raw == 0:
             p_error("[-] Target malloc failed")
@@ -338,11 +326,12 @@ class ShellcodeElfLoader:
         self.loaded_elf_base = (raw + 15) & ~7
         p_log("[*] Allocated Target Memory at: 0x{:08X} (raw 0x{:08X}, 8-aligned)".format(
             self.loaded_elf_base, raw))
-        if self.loaded_elf_base == 0:
-            p_error("[-] Target malloc failed")
-            return 0, 0
         path_bytes = str_to_utf16le_bytes("C:\\DATA\\primetcc.hpappdir\\" + filename)
         path_addr = self.dbg.call(ADDR_MALLOC, len(path_bytes))
+        if path_addr == 0:
+            p_error("[-] Target malloc failed (path)")
+            self.free_image()
+            return 0, 0
         self.dbg.write_mem_bytes(path_addr, path_bytes)
         try:
             self.entry_point = self.dbg.call(self.loader_addr, path_addr,
@@ -350,9 +339,9 @@ class ShellcodeElfLoader:
             p_log("[+] Shellcode returned Entry Point: 0x{:08X}".format(self.entry_point))
             if self.entry_point == 0 or self.entry_point < 0x30000000:
                 p_error("[-] Loading failed")
+                self.free_image()
                 return 0, 0
-            # MicroPython 无法打开 C:\... 绝对路径；传相对文件名
-            # （与本文件里其它 uio.FileIO 同样的规则）
+
             log_addr = ElfTools.find_primerlog_addr(filename, self.loaded_elf_base)
             p_log("[+] PRIMELOG ring at: 0x{:08X}".format(log_addr))
             return self.entry_point, log_addr
@@ -360,15 +349,17 @@ class ShellcodeElfLoader:
             if path_addr:
                 self.dbg.call(ADDR_FREE, path_addr)
 
-    def unload(self):
+    def free_image(self):
         if self.loaded_elf_raw:
             self.dbg.call(ADDR_FREE, self.loaded_elf_raw)
             self.loaded_elf_raw = 0
             self.loaded_elf_base = 0
+
+    def unload(self):
+        self.free_image()
         if self.loader_addr:
             self.dbg.call(ADDR_FREE, self.loader_addr)
             self.loader_addr = 0
-
 
 def str_to_utf16le_bytes(s):
     res = bytearray()
@@ -380,28 +371,30 @@ def str_to_utf16le_bytes(s):
     res.append(0)
     return bytes(res)
 
-
-# ---------------------------------------------------------------------------
-# PRIMELOG 流式回显
-# ---------------------------------------------------------------------------
 class LogReader:
-    """把 C 侧的 PRIMELOG 环（魔数 "PRIMELOG"，int count，
-    char data[RING]）流式回显到控制台。color_fn 选择文本颜色
-    （p_log = 灰色信息，p_out = 蓝色用户输出）；classify 把 TCC
-    编译器错误/警告行标为红/橙。"""
-    def __init__(self, dbg, log_addr, color_fn=p_log, classify=False):
+    def __init__(self, dbg, log_addr, color_fn=p_log, classify=False, start=0):
         self.dbg = dbg
         self.addr = log_addr
-        self.local = 0
+        self.local = start
         self.ring = 32768
-        self.pend = ""     # 彩色流式回显的部分行缓冲
+        self.pend = ""
         self.color_fn = color_fn
         self.classify = classify
+
+    @staticmethod
+    def head(dbg, log_addr):
+        if not log_addr:
+            return 0
+        return struct.unpack("<I", dbg.read_mem(log_addr + 8, 4))[0]
 
     def process(self):
         if not self.addr:
             return
-        head = struct.unpack("<I", self.dbg.read_mem(self.addr + 8, 4))[0]
+        head = LogReader.head(self.dbg, self.addr)
+        if head < self.local:
+            self.local = head
+        if head - self.local > self.ring:
+            self.local = head - self.ring
         if head > self.local:
             n = head - self.local
             pos = self.local % self.ring
@@ -414,7 +407,7 @@ class LogReader:
                 txt = chunk.decode("utf-8", "ignore")
             except Exception:
                 txt = str(chunk)
-            # 流式输出完整行并上色；部分行留待下次
+
             self.pend += txt
             while "\n" in self.pend:
                 line, self.pend = self.pend.split("\n", 1)
@@ -437,19 +430,9 @@ class LogReader:
             return txt
         return None
 
-
-# ---------------------------------------------------------------------------
-# TCC 的配置（argc/argv），与 C 侧期望的结构相同：
-#   struct hp_config { unsigned magic; int argc; char **argv;
-#                      unsigned env_count; char **envs; }  magic = 0xD00BC760
-# ---------------------------------------------------------------------------
 CONFIG_MAGIC = 0xD00BC760
-RING = 32768  # 必须与 hp_libc.h 的环大小一致
+RING = 32768
 
-# 机上调隔离开关：为 False 时 code.elf 以 input state = 0 运行，
-# hp_input_install() 失败，钩子永不装配。若在此模式下计算器自身的按键
-# 仍不工作，说明 OS 输入循环被早前一次损坏的构建卡住了，需要硬重启
-# （拔电池 / 复位孔）——没有软件能解开它。
 INPUT_ENABLE = True
 
 class ConfigBuilder:
@@ -482,13 +465,7 @@ class ConfigBuilder:
             self.dbg.call(ADDR_FREE, a)
         self.allocations = []
 
-
-# ---------------------------------------------------------------------------
-# 真实退出码上报：无论 main() 返回什么，固件调试接口都报告 2；
-# 因此 hp_entry 把真值以 "RT_RET:<n>" 写入 PRIMELOG 环，我们在此解析。
-# ---------------------------------------------------------------------------
 def _parse_rt_ret(text):
-    """取出 hp_entry 以 RT_RET:<n> 记录的真实退出码。"""
     i = text.rfind("RT_RET:")
     if i < 0:
         return None
@@ -502,21 +479,13 @@ def _parse_rt_ret(text):
     except Exception:
         return None
 
-
-# ---------------------------------------------------------------------------
-# 常驻 TCC（tcc.slot）：把 ~675KB 的 tcc.elf 映像 + shellcode 加载器在多次
-# 运行间保留在固件内存中，使反复的“编译+运行”不再抖动固件堆（README 中
-# 的“跑 5-9 次后崩溃”正是这种抖动：每次运行在小的共享堆上
-# malloc/free 约 900KB）。
-#
-# 槽文件（20 字节，<IIIII）：loader_addr, base, size, entry_point, log_addr。
-# 重启或堆复用会使常驻映像失效，因此复用前我们校验 shellcode 加载器的
-# 第一条指令、base 处的 ELF 魔数，以及常驻映像大小与磁盘上的 tcc.elf
-# 一致（重新部署后大小不同的 tcc.elf 绝不能被跳过——例如带常驻钩子的
-# 构建比上一个大了 3KB）。
-# ---------------------------------------------------------------------------
 TCC_SLOT = "tcc.slot"
-
+SLOT_MAGIC = 0x32534354
+SLOT_FMT = "<IIIIIIII"
+SLOT_LEN = 32
+SLOT_IDLE = 0
+SLOT_BUSY = 1
+LOADER_MAGIC = b"\x0b\x00\x00\xea"
 
 def _tcc_file_size():
     try:
@@ -526,90 +495,144 @@ def _tcc_file_size():
     except Exception:
         return 0
 
+def _tcc_elf_header():
+    try:
+        with uio.FileIO("tcc.elf", "rb") as f:
+            ehdr = f.read(52)
+            if len(ehdr) < 52 or ehdr[0:4] != b"\x7fELF":
+                return b""
+            e_phoff = struct.unpack_from("<I", ehdr, 28)[0]
+            e_phentsize = struct.unpack_from("<H", ehdr, 42)[0]
+            e_phnum = struct.unpack_from("<H", ehdr, 44)[0]
+            n = min(e_phoff + e_phentsize * e_phnum, 512)
+            f.seek(0)
+            return f.read(n)
+    except Exception:
+        return b""
 
 def _slot_load(dbg, loader):
-    """复用上一次运行的常驻 tcc.elf，或返回 None 表示重新加载
-    （随后保存槽）。"""
     try:
         with uio.FileIO(TCC_SLOT, "rb") as f:
-            b = f.read(20)
+            b = f.read(SLOT_LEN)
     except Exception:
-        return None                      # 尚无槽：首次运行
+        return None
     try:
-        if len(b) < 20:
-            return None
-        la, base, size, entry, log_addr = struct.unpack("<IIIII", b)
-        if min(la, base, entry, log_addr) < 0x30000000:
-            return None
-        if size != _tcc_file_size():     # 磁盘上的 tcc.elf 大小已变
-            return None
-        if dbg.read_mem(la, 4) != b"\x0b\x00\x00\xea":  # b +0x2c (loader)
-            return None
-        if dbg.read_mem(base, 4) != b"\x7fELF":          # ELF magic
+        if len(b) < SLOT_LEN:
+            why = "old slot format"
+        else:
+            (magic, state, la, base, mem_size, file_size, entry,
+             log_addr) = struct.unpack(SLOT_FMT, b)
+            why = None
+            if magic != SLOT_MAGIC:
+                why = "bad slot magic"
+            elif state != SLOT_IDLE:
+                why = "previous run did not finish (crash/restart?)"
+            elif min(la, base, entry, log_addr) < 0x30000000:
+                why = "bad addresses"
+            elif (file_size != _tcc_file_size() or
+                  mem_size != ElfTools.get_elf_memory_size("tcc.elf")):
+                why = "tcc.elf on disk changed"
+            elif dbg.read_mem(la, 4) != LOADER_MAGIC:
+                why = "loader shellcode gone"
+            else:
+                hdr = _tcc_elf_header()
+                if not hdr or dbg.read_mem(base, len(hdr)) != hdr:
+                    why = "resident image does not match tcc.elf"
+                elif dbg.read_mem(log_addr, 8) != b"PRIMELOG":
+                    why = "PRIMELOG ring gone"
+        if why:
+            p_log("[*] tcc.slot not reused (%s); loading tcc.elf" % why)
             return None
         loader.loader_addr = la
-        loader.loaded_elf_raw = 0       # 不要释放外部指针
+        loader.loaded_elf_raw = 0
         loader.loaded_elf_base = base
-        loader.loaded_elf_size = size
+        loader.loaded_elf_size = mem_size
         loader.entry_point = entry
         p_log("[+] reusing resident tcc.elf at 0x{:08X} (tcc.slot)".format(base))
         return entry, log_addr
     except Exception as e:
-        p_warning("[!] tcc.slot unusable (%r); reloading tcc.elf" % (e,))
+        p_warning("[!] tcc.slot unusable (" + _err_text(e) +
+                  "); reloading tcc.elf")
         return None
 
-
-def _slot_save(loader, log_addr):
+def _slot_save(loader, log_addr, state=SLOT_IDLE, quiet=False):
     try:
-        b = struct.pack("<IIIII", loader.loader_addr, loader.loaded_elf_base,
-                        loader.loaded_elf_size, loader.entry_point, log_addr)
+        b = struct.pack(SLOT_FMT, SLOT_MAGIC, state, loader.loader_addr,
+                        loader.loaded_elf_base, loader.loaded_elf_size,
+                        _tcc_file_size(), loader.entry_point, log_addr)
         with uio.FileIO(TCC_SLOT, "wb") as f:
             f.write(b)
-        p_log("[+] tcc.slot saved (tcc.elf stays resident)")
+        if not quiet:
+            p_log("[+] tcc.slot saved (tcc.elf stays resident)")
+        return True
     except Exception as e:
-        p_warning("[!] could not write tcc.slot: %r" % (e,))
+        p_warning("[!] could not write tcc.slot: " + _err_text(e))
+        return False
 
+def _remove_slot(dbg=None):
+    return _remove_file(TCC_SLOT, dbg)
 
 def reset_tcc():
-    """删除 tcc.slot：下次运行会重新分配并重新加载 tcc.elf。
-    （旧的常驻映像会留在固件内存里直到计算器复位——删槽只是阻止它
-    再被复用。）"""
-    try:
-        import os as _os
-        _os.remove(TCC_SLOT)
-    except Exception:
-        try:
-            uio.remove(TCC_SLOT)
-        except Exception:
-            p_log("[!] no tcc.slot to remove")
-            return
-    p_log("[+] tcc.slot removed; next run reloads tcc.elf")
+    if _remove_slot():
+        p_log("[+] tcc.slot removed; next run reloads tcc.elf")
+    else:
+        p_log("[!] no tcc.slot to remove")
 
-
-# C 运行时把诊断写到应用目录的绝对路径
-# （rt/hp_rt.c 的 diag_log：C:\DATA\primetcc.hpappdir\crash.log）。真机上
-# MicroPython 应用的 CWD 是父目录（C:\DATA），因此纯相对名（"crash.log"）
-# 会静默命中另一个不存在的文件，导致旧日志从未被清理/读取/追加。
-# 两种写法都做；优先绝对路径。
 TRACE_DIR = "C:\\DATA\\primetcc.hpappdir"
 
+def _open_file_dbg():
+    try:
+        return PrimeDebug(quiet=True)
+    except Exception:
+        return None
 
-def _remove_file(name):
+def _delete_path(path, dbg):
+    b = str_to_utf16le_bytes(path)
+    p = dbg.call(ADDR_MALLOC, (len(b) + 3) & ~3)
+    if not p:
+        return False
+    try:
+        dbg.write_mem_bytes(p, b)
+        return dbg.call(ADDR_WREMOVE, p) == 0
+    finally:
+        try:
+            dbg.call(ADDR_FREE, p)
+        except Exception:
+            pass
+
+def _delete_name(name, dbg):
     for p in (TRACE_DIR + "\\" + name, name):
         try:
-            import os as _os
-            _os.remove(p)
+            if _delete_path(p, dbg):
+                return True
         except Exception:
-            try:
-                uio.remove(p)
-            except Exception:
-                pass
+            pass
+    return False
 
+def _remove_file(name, dbg=None):
+    if dbg is not None:
+        if _delete_name(name, dbg):
+            return True
+    else:
+        d = _open_file_dbg()
+        if d is not None:
+            try:
+                if _delete_name(name, d):
+                    return True
+            finally:
+                try:
+                    d.close()
+                except Exception:
+                    pass
+    for p in (TRACE_DIR + "\\" + name, name):
+        try:
+            uio.remove(p)
+            return True
+        except Exception:
+            pass
+    return False
 
 def _append_trace(line):
-    """向 crash.log 持久追加一行标记。C 运行时的 diag_log 会把每一步
-    追加到那里；这些 M 标记记录 MicroPython 侧在程序之后重新获得控制权。
-    先尝试 'ab'；固件若拒绝则退回读+重写。"""
     for path in (TRACE_DIR + "\\crash.log", "crash.log"):
         try:
             with uio.FileIO(path, "ab") as f:
@@ -625,20 +648,24 @@ def _append_trace(line):
     except Exception:
         pass
 
-
-def _clear_trace_files():
-    """一次完全成功的运行会让 stage.txt / tcc.log / crash.log 留下陈旧
-    内容；否则下一次运行会把它当成子虚乌有的“上次崩溃痕迹”展示，哪怕
-    什么都没崩。仅在干净、完整的一次运行后清理——崩溃/重启会把它们
-    留下供诊断。"""
-    _remove_file("stage.txt")
-    _remove_file("tcc.log")
-    _remove_file("crash.log")
-
+def _clear_trace_files(dbg=None):
+    d = dbg
+    own = False
+    if d is None:
+        d = _open_file_dbg()
+        own = d is not None
+    try:
+        _remove_file("stage.txt", d)
+        _remove_file("tcc.log", d)
+        _remove_file("crash.log", d)
+    finally:
+        if own:
+            try:
+                d.close()
+            except Exception:
+                pass
 
 def _read_any(name):
-    """读取一个 trace 文件，先试运行时写入的应用目录绝对路径
-    （C 运行时写在那里），回退到相对名。"""
     for p in (TRACE_DIR + "\\" + name, name):
         try:
             with uio.FileIO(p, "rb") as f:
@@ -647,10 +674,7 @@ def _read_any(name):
             pass
     return b""
 
-
 def _trace_logs_exist():
-    """读取上一次（未完成）运行留下的 trace 文件并展示。
-    任一文件有内容则返回 True。"""
     have = False
     st = _read_any("stage.txt")
     if st:
@@ -662,10 +686,7 @@ def _trace_logs_exist():
         p_warning("--- previous tcc.log (crash trace) ---")
         p_warning(decode_bytes(prev))
         p_log("--- end previous log ---")
-    # crash.log：C 运行时（diag_log）把每个完成的步骤持久追加到这里
-    # （逐行重写并关闭）；main.py 只追加自己的 M1..M4 标记，因此崩溃+重启
-    # 后能同时看到运行轨迹和崩溃位置。
-    # （这里用 "wb" 会截断运行时留下的轨迹——真机上只见到 "M4 dbg-closed"。）
+
     cr = _read_any("crash.log")
     if cr:
         have = True
@@ -673,12 +694,7 @@ def _trace_logs_exist():
                   decode_bytes(cr).strip())
     return have
 
-
 def _handle_stale_logs():
-    """崩溃闸门：若上一次运行留下了 trace 日志，在编译前停下，让用户
-    先读它们——重新编译同一个会崩溃的程序会再次崩溃并覆盖/刷新日志，
-    使其无法阅读。用户答 y（删除日志并编译）或其它（保留日志，不编译）。
-    返回 True 表示继续，False 表示放弃本次运行。"""
     if not _trace_logs_exist():
         return True
     p_warning("[!] The previous run did not finish cleanly; the program")
@@ -688,119 +704,121 @@ def _handle_stale_logs():
     except Exception:
         ans = ""
     if ans.strip().lower().startswith("y"):
-        _remove_file("stage.txt")
-        _remove_file("tcc.log")
-        _remove_file("crash.log")
+        _clear_trace_files()
         p_pass("[+] trace logs deleted; compiling now")
         return True
     p_log("[-] trace logs kept; not compiling.  Fix the program, re-run,")
     p_log("    and answer y to clear the logs (the logs stay readable).")
     return False
 
-
-
-# ---------------------------------------------------------------------------
-# 计算器上使用的 TCC 命令行
-# ---------------------------------------------------------------------------
-def tcc_argv():
-    return [
+def tcc_argv(extra=None):
+    argv = [
         "tcc",
         "-nostdlib", "-shared", "-Wl,-e,hp_entry",
         "-I", "C:\\DATA\\primetcc.hpappdir",
+    ]
+    if extra:
+        argv.extend(extra)
+    argv.extend([
         "-o", "C:\\DATA\\primetcc.hpappdir\\code.elf",
         "C:\\DATA\\primetcc.hpappdir\\code.c",
         "C:\\DATA\\primetcc.hpappdir\\rt_core.o",
         "C:\\DATA\\primetcc.hpappdir\\rt_svc.o",
         "C:\\DATA\\primetcc.hpappdir\\rt_aeabi.o",
         "C:\\DATA\\primetcc.hpappdir\\rt_math.o",
-    ]
+    ])
+    return argv
 
+def _read_source(source_text, source_file):
+    if source_text is not None:
+        return source_text
+    if source_file is not None:
+        try:
+            with uio.FileIO(source_file, "rb") as f:
+                return decode_bytes(f.read())
+        except Exception:
+            p_error("[-] cannot open " + _safe_text(source_file))
+            return None
+    try:
+        with uio.FileIO("main.py", "rb") as f:
+            txt = decode_bytes(f.read())
+    except Exception:
+        p_error("[-] cannot open main.py")
+        return None
+    start = txt.rfind("/* PRIME-C-CODE-BEGIN */")
+    end = txt.rfind("/* PRIME-C-CODE-END */")
+    if start < 0 or end < 0:
+        p_error("[-] no PRIME-C-CODE markers found")
+        return None
+    return txt[start + len("/* PRIME-C-CODE-BEGIN */"):end]
 
-def compile_and_run(source_text=None, source_file=None):
-    """用计算器上的 TCC 编译源码（文本或文件）并运行。"""
+def compile_and_run(source_text=None, source_file=None, extra=None):
     p_log("--- primetcc: TCC on HP Prime ---")
 
-    # 若上一次运行崩溃，其阶段标记 + 日志会被持久留下
     if not _handle_stale_logs():
+        return
+
+    code = _read_source(source_text, source_file)
+    if code is None:
+        return
+    if not code.strip():
+        p_error("[-] source is empty")
         return
 
     dbg = None
     loader = None
+    loader2 = None
     cfg_b = None
     _run_ok = False
-    _prog_ok = False   # 用户程序本身是否完整跑完
+    _prog_started = False
+    _prog_ok = False
+    _tcc_running = False
+    _slot_busy = False
+    _slot_log_addr = 0
     STEP = "init"
     try:
-        STEP = "debug interface"
-        dbg = PrimeDebug()
-
-        # 1. 把 C 源码写入 code.c
-        # 注意：MicroPython 的文件访问使用相对路径（Python 应用的 cwd 是
-        # 应用文件夹）。只有递给 shellcode 加载器的路径才用绝对的
-        # C:\\DATA\\... 形式（固件 fopen）。
-        if source_text is not None:
-            code = source_text
-        elif source_file is not None:
-            with uio.FileIO(source_file, "rb") as f:
-                code = decode_bytes(f.read())
-        else:
-            # 从本文件读取标记段
-            try:
-                with uio.FileIO("main.py", "rb") as f:
-                    txt = decode_bytes(f.read())
-            except Exception:
-                txt = ""
-            # 注意：必须用 rfind，不能用 find！标记字符串也出现在这个函数
-            # 自己的源码里（下面的 txt.find 调用），所以 find() 会匹配到
-            # 它们并产生 31 字节的垃圾 code.c
-            # （已硬件验证：code.c 变成 '")\n...end = txt.find("'）。
-            # rfind 会选中本文件末尾的真正标记。
-            start = txt.rfind("/* PRIME-C-CODE-BEGIN */")
-            end = txt.rfind("/* PRIME-C-CODE-END */")
-            if start < 0 or end < 0:
-                p_error("[-] no PRIME-C-CODE markers found")
-                return
-            code = txt[start + len("/* PRIME-C-CODE-BEGIN */"):end]
+        STEP = "write code.c"
         with uio.FileIO("code.c", "wb") as f:
             f.write(code.encode("utf-8"))
 
         p_log("[*] source written to code.c")
-        # 删除上一次运行遗留的 code.elf，使失败的编译
-        # 绝不会运行到旧程序
-        try:
-            import os as _os
-            _os.remove("code.elf")
-        except Exception:
-            try:
-                uio.remove("code.elf")
-            except Exception:
-                pass
+
+        STEP = "debug interface"
+        dbg = PrimeDebug()
+
+        _remove_file("code.elf", dbg)
         STEP = "load tcc.elf"
 
-        # 2. 加载 TCC 本体——tcc.slot 有效时跨运行常驻
         loader = ShellcodeElfLoader(dbg)
         slot = _slot_load(dbg, loader)
         if slot is not None:
             entry, log_addr = slot
         else:
+            _remove_slot(dbg)
             if not loader.upload_loader():
                 return
             entry, log_addr = loader.load_elf("tcc.elf")
             if not entry:
                 p_error("[-] failed to load tcc.elf")
+                loader.unload()
                 return
-            _slot_save(loader, log_addr)
 
-        # 3. 用编译命令行运行 TCC，并流式回显其日志
+        _slot_log_addr = log_addr
+        _slot_busy = _slot_save(loader, log_addr, SLOT_BUSY,
+                                quiet=slot is not None)
+
         STEP = "run TCC"
         cfg_b = ConfigBuilder(dbg)
-        cfg_addr = cfg_b.build(tcc_argv())
+        cfg_addr = cfg_b.build(tcc_argv(extra))
         p_log("[*] starting TCC...")
-        # 入口立即返回；TCC 在固件线程上运行，
-        # main.py 轮询 PRIMELOG 环直到看到 TCC_DONE:<code>
+
+        log_start = LogReader.head(dbg, log_addr)
+
+        _tcc_running = True
         ret = dbg.call(entry, cfg_addr, 0)
         p_log("[+] entry returned: 0x{:08X}".format(ret))
-        reader = LogReader(dbg, log_addr, color_fn=p_log, classify=True)
+        reader = LogReader(dbg, log_addr, color_fn=p_log, classify=True,
+                           start=log_start)
         t0 = hpprime.ticks()
         exit_code = None
         text = ""
@@ -822,6 +840,7 @@ def compile_and_run(source_text=None, source_file=None):
                         exit_code = int(num) if num else 0
                     except Exception:
                         exit_code = 0
+                    _tcc_running = False
                     break
             if hpprime.ticks() - t0 > 120000:
                 p_warning("\n[!] timeout waiting for TCC")
@@ -842,7 +861,6 @@ def compile_and_run(source_text=None, source_file=None):
         if cfg_b:
             cfg_b.free_all()
 
-        # 4. 若编译失败，就停在这里（绝不运行陈旧的程序）
         if exit_code is None:
             p_error("[-] TCC did not finish (timeout); aborting")
             return
@@ -858,9 +876,7 @@ def compile_and_run(source_text=None, source_file=None):
         if not exists:
             p_error("[-] code.elf was not produced; TCC failed")
             return
-        # TCC 对非 static 全局变量的引用会发出 R_ARM_ABS32，shellcode
-        # 加载器无法解析——首次访问就崩溃。把符号值折入，改换
-        # R_ARM_RELATIVE。
+
         ElfTools.patch_shared_relocs("code.elf")
 
         STEP = "load code.elf"
@@ -871,9 +887,7 @@ def compile_and_run(source_text=None, source_file=None):
         if not entry2:
             p_error("[-] failed to load code.elf")
             return
-        # 在 tcc.elf 中定位常驻输入钩子状态（"PRIMEIN"）；
-        # code.elf 的 hp_entry 在 r0 收到其地址，hp_input.c 据此驱动共享
-        # 队列。没有它，输入装配会失败。
+
         state_addr = ElfTools.find_magic_addr("tcc.elf", b"PRIMEIN",
                                               loader.loaded_elf_base)
         if state_addr == 0:
@@ -888,13 +902,12 @@ def compile_and_run(source_text=None, source_file=None):
         p_log("[*] running user program (input state 0x{:08X})..."
               .format(state_addr))
         reader2 = LogReader(dbg, log_addr2, color_fn=p_out, classify=False)
+        _prog_started = True
         ret2 = dbg.call(entry2, state_addr, 0)
-        # M0：Python 重新获得控制权——若重启后 crash.log 中缺少这行，
-        # 说明崩溃发生在 hp_entry 的 'bx lr' 与这里之间（固件侧），
-        # 而不是下面的代码。
-        _prog_ok = True     # dbg.call 已返回：程序完整跑完
+
+        _prog_ok = True
         _append_trace(b"M0 python-regained r0=0x%08X\n" % (ret2 & 0xFFFFFFFF))
-        # 把日志环抽干（环位于 code.elf 内）
+
         tail = ""
         for _ in range(16):
             chunk = reader2.process()
@@ -908,8 +921,7 @@ def compile_and_run(source_text=None, source_file=None):
             except Exception:
                 print(reader2.pend)
         tail += reader2.pend
-        # 调试接口对任意程序都报告 2；真实退出码
-        # 经 hp_entry 的 RT_RET:<n> 日志行传来
+
         real_ret = _parse_rt_ret(tail)
         if real_ret is not None:
             retline = "\n[+] user program returned: {} (RT_RET; debug interface said 0x{:08X})".format(
@@ -922,24 +934,17 @@ def compile_and_run(source_text=None, source_file=None):
             p_pass(retline)
         else:
             p_error(retline)
-        # 输入钩子常驻在 tcc.elf 中，因此 code.elf 总是可以安全释放——
-        # 不再有泄漏保留路径，也没有钩子在途的竞态。
+
         try:
             loader2.unload()
             p_log("[+] code.elf freed (resident input hook)")
         except Exception as e:
-            p_warning("[!] unload failed: %r" % (e,))
-        _run_ok = True            # 完全成功：清理陈旧的 trace 文件
-
+            p_warning("[!] unload failed: " + _err_text(e))
+        _run_ok = True
     except KeyboardInterrupt:
         p_warning("\n[!] Interrupted")
     except Exception as e:
-        p_error("[!!] error at step '%s': %r (type %s)" % (STEP, e, type(e).__name__))
-        try:
-            import sys as _sys
-            _sys.print_exception(e)
-        except Exception:
-            pass
+        p_error("[!!] " + STEP + ": " + _err_text(e))
     finally:
         if not _prog_ok:
             _append_trace(b"M1 entering-finally\n")
@@ -950,10 +955,22 @@ def compile_and_run(source_text=None, source_file=None):
                 pass
         if not _prog_ok:
             _append_trace(b"M2 cfg-freed\n")
-        # tcc.elf 故意保持常驻（tcc.slot），使反复运行
-        # 不再抖动固件堆；这里无需卸载。
+
+        if loader2 is not None and (_prog_ok or not _prog_started):
+            try:
+                loader2.unload()
+            except Exception:
+                pass
+
+        if _slot_busy and not _tcc_running and loader is not None:
+            _slot_save(loader, _slot_log_addr, SLOT_IDLE, quiet=True)
         if not _prog_ok:
             _append_trace(b"M3 tcc-kept-resident\n")
+
+        if _run_ok:
+            _clear_trace_files(dbg)
+        elif _prog_ok:
+            _remove_file("crash.log", dbg)
         if dbg is not None:
             try:
                 dbg.close()
@@ -961,32 +978,127 @@ def compile_and_run(source_text=None, source_file=None):
                 pass
         if not _prog_ok:
             _append_trace(b"M4 dbg-closed\n")
-        # 最后：完全成功的一次运行后，丢弃陈旧的 stage/tcc/crash
-        # 日志，使下一次运行不显示子虚乌有的“上次崩溃痕迹”
-        # （崩溃/重启会把它们留下供诊断）。
-        if _run_ok:
-            _clear_trace_files()
-        elif _prog_ok:
-            _remove_file("crash.log")   # 程序已结束；没有崩溃需要保留
         p_pass("--- done ---")
 
+def _local_file(path):
+    p = path.replace("/", "\\")
+    i = p.rfind("\\")
+    if i >= 0:
+        p = p[i + 1:]
+    return p
 
-# ---------------------------------------------------------------------------
-# 默认程序：在标记之间编辑 C 源码
-# ---------------------------------------------------------------------------
+def compile_file(path, extra=None):
+    return compile_and_run(source_file=_local_file(path), extra=extra)
+
+def compile_text(text, extra=None):
+    return compile_and_run(source_text=text, extra=extra)
+
+def run_file(path):
+    return compile_file(path)
+
+def run_default():
+    if SOURCE_TEXT:
+        return compile_text(SOURCE_TEXT)
+    if SOURCE_FILE:
+        return compile_file(SOURCE_FILE)
+    return compile_and_run()
+
+def _shell_run(args):
+    if args and args[0] == "-run":
+        args = args[1:]
+    src = None
+    extra = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-o":
+            i += 2
+            continue
+        if a in ("-I", "-D", "-U", "-L", "-l"):
+            extra.append(a)
+            if i + 1 < len(args):
+                extra.append(args[i + 1])
+                i += 1
+        elif a.startswith("-"):
+            extra.append(a)
+        elif src is None:
+            src = a
+        else:
+            extra.append(a)
+        i += 1
+    if src is None:
+        p_error("[-] usage: tcc -run file.c")
+        return
+    compile_file(src, extra)
+
+def _shell_command(line):
+    parts = line.split()
+    cmd = parts[0].lower()
+    if cmd in ("exit", "quit"):
+        return False
+    if cmd in ("clear", "cls"):
+        try:
+            hpprime.eval('print()')
+        except Exception:
+            pass
+        return True
+    if cmd == "help":
+        p_log("tcc -run file.c")
+        p_log("run file.c")
+        p_log("run")
+        p_log("reset")
+        p_log("clear")
+        p_log("exit")
+        return True
+    if cmd == "reset":
+        reset_tcc()
+        return True
+    if cmd == "run":
+        if len(parts) > 1:
+            compile_file(parts[1])
+        else:
+            run_default()
+        return True
+    if cmd == "tcc":
+        _shell_run(parts[1:])
+        return True
+    if cmd.endswith(".c"):
+        compile_file(cmd)
+        return True
+    p_error("[-] unknown command: " + cmd)
+    return True
+
+def shell():
+    p_log("primetcc shell")
+    while True:
+        try:
+            line = input("tcc> ")
+        except KeyboardInterrupt:
+            p_log("")
+            continue
+        except EOFError:
+            break
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            if not _shell_command(line):
+                break
+        except KeyboardInterrupt:
+            p_warning("[!] interrupted")
+        except Exception as e:
+            p_error("[!!] " + _err_text(e))
+    p_log("bye")
+
 def main():
-    # 清空 PPL 终端，使每次运行都从干净的控制台开始
-    # （无参数的 PPL print() 会抹掉终端输出区）
     try:
         hpprime.eval('print()')
     except Exception:
         pass
-    compile_and_run()
+    if AUTO_RUN:
+        run_default()
+    shell()
 
-
-# `import main` 时自动运行（计算器的 Python 应用没有 __main__）。
-# PRIMETCC_NO_AUTORUN=1 可跳过，供宿主侧测试导入这些辅助函数
-# （计算器没有 os.environ，故用 try/except 保持自动运行开启）。
 _AUTORUN = True
 try:
     import os as _os0
@@ -1000,27 +1112,12 @@ if _AUTORUN:
 
 """
 
-
-
-
-
-
-
 /* PRIME-C-CODE-BEGIN */
 #include "prime.h"
-
-/* 在这里写你的程序，然后运行这个 Python 应用。
- * （完整演示在宿主的 examples/ 下：gui、ball、mandel、...） */
 
 int main(void) {
     return 0;
 }
 /* PRIME-C-CODE-END */
-
-
-
-
-
-
 
 """
