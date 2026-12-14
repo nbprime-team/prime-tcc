@@ -258,8 +258,8 @@ class Firmware:
             fh = r[0]
             f = self.files.get(fh)
             r[0] = f[2] if f else -1
-        elif num == 0x100d4:  # fread(buf, nmemb, size, fd)
-            buf, size, fh = r[0], r[2], r[3]
+        elif num == 0x100d4:  # fread(buf, size, nmemb, fd)
+            buf, size, fh = r[0], r[1] * r[2], r[3]
             f = self.files.get(fh)
             if f is None or f[1][0] not in 'ra+':
                 r[0] = 0
@@ -269,7 +269,7 @@ class Firmware:
                     data = fh_.read(size)
                 self.emu.mem[buf - BASE:buf - BASE + len(data)] = data
                 f[2] += len(data)
-                r[0] = len(data)
+                r[0] = (len(data) // size) if size else 0   # items, not bytes
         elif num == 0x100d7:  # fwrite(buf, nmemb, size, fd)
             buf, size, fh = r[0], r[2], r[3]
             f = self.files.get(fh)
